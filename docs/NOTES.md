@@ -1730,3 +1730,157 @@ fixture re-capture left to the gated manual smoke).
 7. **Claude `init` line**: preserved as `system` (session/tool
    context) rather than dropped with the hook lines — replay
    fidelity for the M10 golden suite. Hook lines dropped.
+
+---
+
+## M7 — Run dispatch & infra-only retry
+
+Branch `feat/initial-mvp` (HEAD `b3e6184` at dispatch, M6 committed).
+Worker deliverable left uncommitted for the orchestrator to commit.
+No M8 work started (HTTP server/UI is M8); no dependencies added;
+`package.json` untouched; no fleet files edited. Contract:
+implementation_prompt.md §7 M7 + §4 D10/D14/D15 + §6.2 legal map.
+
+### Files created
+
+- `src/dispatch/runner.ts` (new dir `src/dispatch/`) — `runCard(db,
+  config, cardId, opts)` + `createDispatcher(deps)`, typed errors
+  `DispatchError` / `IllegalCardStartError` / `ForeignWorktreeError`,
+  `RunReport {started, reason?, outcome, attempts, bundleSha256s,
+  agent, worktreePath, branchName, failureClass, error?}`.
+- `tests/dispatch.test.ts` — 7 hermetic tests (StubRunner +
+  AlwaysInfraStub + DebuggerStub doubles, temp git target repo,
+  temp DB, `gateCommands=[]` via `reaConfigSchema.parse` — no
+  global config file mutated, no real CLIs, D20).
+
+### Design decisions (flagged for orchestrator review)
+
+1. **Failure class is consumed, never re-derived** (M6 verifier
+   note): a failed gate inherits `GateResult.failureClass`
+   (gate-command exit ⇒ `code`; spawn/timeout ⇒ `infra`, D23
+   table); an agent `error` event's `failureClass` is taken
+   verbatim (agent crash/timeout ⇒ `infra`; registry/schema ⇒
+   `code`, synthetic single-check `GateResult` JSON persisted for
+   the drawer); a runner that throws or ends without a terminal
+   event is transport-class `infra`. Exit codes never classify.
+2. **Infra exhaustion parks directly**: `in_progress → parked`
+   (the §6.2 legal edge) once `infra_retry_count` reaches the
+   card's `retry_limit` (default 5) — never routed through
+   `gate_failed`. With budget left the loop does
+   `in_progress → ready`, re-checks `canStart`, then
+   `ready → in_progress` and retries immediately with a
+   feedback-tailed bundle (prior gate stderr + agent-log tail;
+   assembler also folds in unconsumed `diff_comments` on EVERY
+   attempt, consumed exactly once, D21). If the slot was taken
+   meanwhile the card stays `ready` and the report outcome is
+   `requeued`. A hard backstop (`RUN_CARD_MAX_ATTEMPTS = 25`)
+   parks the card even under a misconfigured `retry_limit`.
+3. **At-capacity semantics**: `canStart` (project `in_progress`
+   count < `maxConcurrency`) is checked once at entry, before any
+   transition or filesystem effect; at capacity the call returns
+   `{started:false, reason:'at_capacity', outcome:'at_capacity',
+   attempts:0}` untouched. Race-safe enough for the single-process
+   M8 dispatcher (transitions are `BEGIN IMMEDIATE` transactions);
+   NOT a multi-process lock — documented in the module header.
+4. **Startable statuses** are `ready | gate_failed | stale` only.
+   `stale` manual re-run enters via its §6.2 `stale → ready →
+   in_progress` edges. Anything else (`blocked`, `in_progress`,
+   `in_review`, `approved`, `parked`) throws the typed
+   `IllegalCardStartError` with zero attempt rows.
+5. **Foreign-worktree rule**: an existing worktree dir is reused
+   when it is a real linked worktree on the card branch and
+   (clean OR dirty with prior attempts — our own residue). Dirty
+   with zero prior attempts, a non-worktree dir, or the wrong
+   branch ⇒ one `infra` attempt recorded, counter advanced,
+   card requeued to `ready` (or parked when exhausted), and a
+   typed `ForeignWorktreeError` (carrying the `RunReport`) thrown.
+   Foreign state is never deleted or overwritten. A missing dir
+   with an existing branch is re-attached
+   (`git worktree add <path> <branch>`); a vanished target repo
+   surfaces as a typed `worktree_create_failed`.
+6. **Per-attempt bookkeeping**: `task_attempts` rows carry
+   sequential `attempt_no` (MAX+1, globally monotonic per card),
+   agent name, started/finished timestamps, `gate_json` (live
+   `GateResult` on the done path; synthetic code-class JSON on
+   agent `error(code)`; NULL on infra agent failures), `log_path`
+   (`<dataDir>/logs/<card>/attempt-<n>.ndjson`, every normalized
+   event appended; its tail feeds the retry bundle), and
+   `failure_class`. `cards.attempt_count` is re-synced from the
+   attempts-row count inside the same `BEGIN IMMEDIATE`
+   transaction; `infra_retry_count` is written absolutely (the
+   single-process dispatcher owns it). `cards.last_gate_json`
+   mirrors the latest attempt's gate JSON; run fields
+   (`assigned_agent`, `worktree_path`, `branch_name`) are stamped
+   at `in_progress` entry. `exit_code` stays NULL (the
+   `AgentRunner` contract exposes no process exit code; the
+   classification never needs one — see decision 1).
+7. **Replay recording seam**: `recordRun` (M6) is invoked when the
+   runner exposes `lastRawLines`; the stock live adapters do not
+   expose raw lines through the `AgentRunner` contract, so for
+   them recording is skipped rather than faked with synthesized
+   lines `ReplayRunner` would mis-normalize. Replays remain
+   recorded for runners that do expose raw lines (M10 golden
+   suite path). Flagged for the orchestrator: exposing raw lines
+   from `runLiveProcess` would close this without contract change.
+8. **Hooks before the agent run**: `ensureWorktreeHooks` (M6) is
+   called after entering `in_progress`; a `preserved` human
+   override is surfaced in `<worktree>/.rea-context/dispatch.log`
+   and never clobbered (M6 merge policy).
+
+### Verification (verbatim, HEAD `feat/initial-mvp` + M7 working tree)
+
+```text
+$ bun test tests/dispatch.test.ts
+ 7 pass
+ 0 fail
+ 100 expect() calls
+Ran 7 tests across 1 file. [419.00ms]
+EXIT:0
+
+$ bun test tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts tests/agents.test.ts tests/gates.test.ts
+ 98 pass
+ 0 fail
+ 461 expect() calls
+Ran 98 tests across 7 files. [5.70s]
+EXIT:0
+
+$ bun test tests/dispatch.test.ts tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts tests/agents.test.ts tests/gates.test.ts
+ 105 pass
+ 0 fail
+ 561 expect() calls
+Ran 105 tests across 8 files. [5.99s]
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+TC:0
+
+$ bun run lint
+Checked 40 files. No fixes applied.
+Found 21 warnings. Found 1 info.   (0 errors — exit 0)
+```
+
+Scenarios pinned in `tests/dispatch.test.ts`: happy path
+(`ready` → stub → gates pass → `in_review`, proposal pending,
+attempt `failure_class` NULL, hooks+bundle on disk); infra
+exhaustion (always-infra stub → `parked` after exactly 5
+attempts, all `infra`, same worktree/branch, log-tail feedback in
+later bundles); code failure (`debugger;` staged → stop-gate
+rejects → `gate_failed` after exactly 1 attempt, class `code`,
+no retry); manual re-run from `gate_failed` (comment consumed,
+gate output + comment body in bundle → `in_review`); concurrency
+(`maxConcurrency=1` + occupied slot → `at_capacity` untouched);
+illegal start (`blocked` → typed error, zero attempts);
+`createDispatcher` binding + unknown-card typed error.
+
+Lint note: 2 new warn-level `noExcessiveCognitiveComplexity`
+findings on `runCardImpl` (40) and `runDispatchLoop` (21) — same
+warn class as the 19 pre-existing M4–M6 warnings; no suppressions
+added. Acceptance `bun run lint → 0 (warn OK)` holds (0 errors).
+
+### Deviations / blockers
+
+- None from the M7 contract. Decision 7 (replay seam) is the one
+  judgment call worth orchestrator review; decision 6's
+  `exit_code=NULL` follows from the `AgentRunner` contract.
+- No live CLI ran in tests (D20); live agent execution remains
+  the manually-gated smoke (M10).
