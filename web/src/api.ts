@@ -1,5 +1,5 @@
 /**
- * Typed API client for the M8 board server (REST + WS push).
+ * Typed API client for the M8/M9 board server (REST + WS push).
  * Mirrors `src/server/routes.ts` response shapes exactly.
  */
 
@@ -108,6 +108,16 @@ export interface InstanceDetail {
   strings: string[];
 }
 
+export interface CardDiffComment {
+  id: string;
+  filePath: string;
+  lineNo: number;
+  body: string;
+  createdAt: string;
+  /** ISO timestamp once the assembler consumed it into a bundle; null while pending. */
+  consumedAt: string | null;
+}
+
 export interface CardDetail {
   card: BoardCard;
   instances: InstanceDetail[];
@@ -116,6 +126,8 @@ export interface CardDetail {
   gate: unknown;
   attempts: Array<Record<string, unknown>>;
   obligations: Array<Record<string, unknown>>;
+  /** Inline diff comments for this card (M9 drawer; appended to detail by routes). */
+  comments: CardDiffComment[];
 }
 
 export type BoardEvent =

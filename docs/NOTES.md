@@ -2024,3 +2024,153 @@ out-of-band DB transition leaves the server healthy.
 
 No live CLI ran in tests (D20); the server suite's run path is never
 exercised to a live agent (at-capacity returns before dispatch).
+
+## M9 — Card drawer & approval UI
+
+Branch `feat/initial-mvp` (HEAD `5592794` at dispatch, M8 committed).
+Deliverables left uncommitted for the orchestrator. M10 not started.
+
+### Files created
+
+- `web/src/components/CardDrawer.tsx` — right slide-over drawer
+  replacing the M8 static `CardDetailPane` (folded in, then deleted —
+  one detail surface, no duplicated rendering). Tabs:
+  - **Evidence** — per-instance (both binaries) decompiled C +
+    disassembly + strings via the M8 `CodePane` (read-only
+    CodeMirror), instance switcher.
+  - **Report/Proposals** — pending proposals; conflicts highlighted
+    (red border/badge + `conflict_reason`); registry-computed
+    confidence shown per proposal + canonical confidence; decided
+    proposals listed; **obligation ledger** panel (per-kind status,
+    owner-digest short, override reason when recorded).
+  - **Diff** — hand-rolled unified-diff rendering (no new dep):
+    `parseUnifiedDiff` derives new-side line numbers from hunk
+    headers (`@@ -a,b +c,d @@`) exactly; clicking a line opens an
+    inline comment box → `POST /api/cards/:id/comments`
+    (`{filePath,lineNo,body}`); existing comments render on their
+    lines + a full list with `consumed_at` state (pending/consumed).
+  - **Log** — live stream via WS `/ws/cards/:id` (`subscribeCard`,
+    subscribed on drawer open, unsubscribed on close; capped tail)
+    + attempt history (`attempt_no`, agent, `failure_class` badge,
+    timestamps).
+  - **Gates** — `last_gate_json` checks rendered (name/ok/exit/
+    trimmed stdout+stderr output), overall pass/fail + failure-class
+    badge.
+  - **Footer pinned** — Run / Approve & Merge / Reject. Approve
+    disabled unless obligations all `satisfied` OR an override
+    reason is entered (D23); ledger panel sits directly above the
+    footer; a server obligations 409 surfaces as a visible alert
+    with an override-reason prompt (input focused, error linked via
+    `aria-describedby`). Reject: note textarea (required) → POST
+    reject → `ready`. All buttons call the SAME `api.ts` functions
+    (`postRun`/`postApprove`/`postReject`/`postComment`).
+- `web/src/api.ts` — added `CardDiffComment` + `comments` on
+  `CardDetail`; `postComment` already existed (M8), reused as-is.
+- `web/src/App.tsx` — card click (board, `j`/`k`, graph node) opens
+  the drawer; keyboard `a`/`x`/`r` unchanged (same API calls);
+  drawer callbacks refresh board + detail after actions.
+- `src/server/routes.ts` — **append-only** extensions (no route
+  renames):
+  1. `GET /api/cards/:id` detail gains `comments` (the M8 detail
+     payload had no comments field — checked first; the drawer
+     needs them for the Diff tab).
+  2. `POST /api/cards/:id/approve` completes D14: obligations
+     pre-check (409 leaves card/symbols/exports/worktree untouched)
+     → `mergeWorktreeBranch` + `removeWorktree(force, deleteBranch)`
+     (409 on dirty/conflict, never forced; removal only after a
+     successful merge) → M5 atomic promote/export/unlock. Response
+     gains a `worktree` summary
+     (`{merged, mergeSha, worktreePath, branchName}`); existing
+     fields unchanged. Ordering is documented in the handler: a
+     merge failure leaves the card `in_review` untouched; a
+     post-merge promotion failure (only a race past the pre-check)
+     leaves the merge landed but un-promoted — re-approve finishes
+     (merge is then up-to-date). Stage-1 cards with no worktree
+     skip merge/removal explicitly (`merged:false`, null paths) —
+     promotion+export is still atomic.
+- `tests/server.test.ts` — **appended** 3 M9 tests (13 prior M8
+  tests untouched; 16 total):
+  - `M9 approve flow > POST approve promotes symbols, regenerates
+    exports, unlocks callers, removes worktree` — real temp git
+    target + `createWorktree` on the D7 branch + `proposeSymbol`
+    (resolvable anchors against both fixture instances) → POST
+    approve 200: `in_review→approved`, `leafSymbol` promoted
+    (DB + `rea/symbols.json` in temp target contains it), blocked
+    SCC caller `lf-cycle-a:s1` → `ready` (D8/D9 unit-unlock via
+    `recomputeUnblockedCards`), worktree directory removed.
+  - `M9 approve flow > POST approve blocked by failed obligation
+    → 409; overrideReason → 200 + recorded` — forced `failed`
+    signature obligation → 409 `obligations not satisfied …
+    signature=failed`, nothing promoted; with `{overrideReason}`
+    → 200, obligation flipped `satisfied` with
+    `{override:true, reason}` in `detail_json` (observable via
+    GET detail), symbol promoted, exports regenerated.
+  - `M9 approve flow > diff comment round-trip: POST → detail
+    unconsumed → bundle-assemble consumed` — POST 201 → GET detail
+    shows it `consumedAt:null` → `assembleBundle` (M5) inlines +
+    stamps `consumed_at` → GET detail shows it consumed.
+  Hermetic: StubRunner-seeded proposals only (no live CLIs run by
+  the suite; the dispatcher path itself is never driven here —
+  same discipline as M8's suite: run-path proven by M7's suite).
+
+### Deviations / decisions (documented, not hidden)
+
+1. **Drawer replaces `CardDetailPane`** (deleted): the M8 pane's
+   evidence view is the drawer's Evidence tab verbatim; keeping
+   both surfaces would double the render paths to maintain.
+2. **Approve ordering is merge-first** (D14 "merge Stage-2 branch
+   (if any) + promote symbols + regenerate exports + unlock +
+   remove worktree" read literally): the obligations gate is
+   pre-checked in the handler so a 409 never lands a half-approved
+   merge; the registry re-checks inside its transaction. Documented
+   limitation above.
+3. **Diff rendering is hand-rolled** (unified lines; new-side
+   numbers from hunk headers; deletions anchor to the deleted old
+   line number shown in the gutter). No new web dependency (per
+   dispatch constraint + D21's CodeMirror precedent).
+4. **Biome dead-code gate:** three M9-authored errors were found
+   and fixed in place — unused `ProposalRow` interface (removed),
+   `noArrayIndexKey` on diff lines (scoped suppression; positional
+   identity, as in M8's attempt dots), import sort in the test
+   file (auto-fixed). True HEAD baseline (`git stash -u`):
+   `Checked 60 files … Found 29 warnings. Found 1 info. exit 0`
+   (verified live; M9 adds 5 complexity warnings from the new
+   drawer/approve code — warn-level, same class as the 29
+   pre-existing `noExcessiveCognitiveComplexity` warnings).
+
+### Verification (verbatim, HEAD feat/initial-mvp + M9 working tree)
+
+```text
+$ bun run build:web
+✓ built in 1.35s
+BUILD_WEB_EXIT:0
+
+$ bun test tests/server.test.ts
+ 16 pass
+ 0 fail
+ 90 expect() calls
+Ran 16 tests across 1 file. [144.00ms]
+
+$ bun test tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts tests/agents.test.ts tests/gates.test.ts tests/dispatch.test.ts
+ 105 pass
+ 0 fail
+ 561 expect() calls
+Ran 105 tests across 8 files. [6.00s]
+
+$ bun run typecheck
+TYPECHECK_EXIT:0
+
+$ (cd web && bunx tsc --noEmit)
+WEB_TSC_EXIT:0
+
+$ bun run lint
+Checked 61 files in 34ms. No fixes applied.
+Found 34 warnings.
+Found 1 info.
+LINT_EXIT:0
+```
+
+Named suites only (13 M8 + 3 M9 server tests; 105 prior tests
+across 8 suites) — bare `bun test` sweeps `.scratch/` and was not
+run. 0 skipped. No live CLIs ran; no fleet-managed files touched;
+no new dependencies (`web/package.json` unchanged).

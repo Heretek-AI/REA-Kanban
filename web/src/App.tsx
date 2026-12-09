@@ -28,7 +28,7 @@ import {
 } from "./api";
 import { BoardCardEl } from "./components/BoardCardEl";
 import { Column } from "./components/BoardColumn";
-import { CardDetailPane } from "./components/CardDetailPane";
+import { CardDrawer } from "./components/CardDrawer";
 import { GraphPane } from "./components/GraphPane";
 import { cn } from "./lib/utils";
 
@@ -506,16 +506,25 @@ export function App(): React.JSX.Element {
 
         {detail !== null ? (
           <aside className="w-[480px] shrink-0 border-l border-zinc-800 bg-zinc-950">
-            <CardDetailPane
+            <CardDrawer
               detail={detail}
               busy={busy}
               onClose={() => {
                 setDetail(null);
                 setActiveCard(null);
               }}
-              onRun={(id) => void doRun(id)}
-              onApprove={(id) => void doApprove(id)}
-              onReject={(id, note) => void doReject(id, note)}
+              onChanged={(message) => {
+                setNotice(message);
+                void loadBoard(projectId);
+                void (async () => {
+                  try {
+                    setDetail(await fetchCardDetail(detail.card.id));
+                  } catch {
+                    // card may have been approved/removed — keep stale detail harmless
+                  }
+                })();
+              }}
+              onError={(message) => setError(message)}
             />
           </aside>
         ) : null}

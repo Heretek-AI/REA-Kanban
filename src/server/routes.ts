@@ -10,7 +10,12 @@ import {
   insertProject,
 } from "../db/queries";
 import type { Dispatcher } from "../dispatch/runner";
-import { getWorktreeDiff } from "../git/worktree";
+import {
+  getWorktreeDiff,
+  isInsideWorkTree,
+  mergeWorktreeBranch,
+  removeWorktree,
+} from "../git/worktree";
 import { importProject, type ProjectImportReport } from "../rea/importer";
 import { CARD_STATUSES, canStart, transitionCard } from "../scheduler/state-machine";
 import { approveCardProposals } from "../symbols/registry";
@@ -24,12 +29,18 @@ import { approveCardProposals } from "../symbols/registry";
  * WebSocket fan-out, and static-file serving.
  *
  * Error contract: JSON `{error}` bodies with correct statuses —
- * 400 bad input, 404 unknown project/card, 409 illegal transition
- * or at-capacity dispatch. The one nuance is `POST …/run` when the
+ * 400 bad input, 404 unknown project/card, 409 illegal transition,
+ * at-capacity dispatch, or a merge/obligations-blocked approve. The
+ * one nuance is `POST …/run` when the
  * dispatcher reports `at_capacity`: the body carries
  * `{started:false, outcome:"at_capacity"}` over HTTP 409 (the call
  * changed nothing), while a started run returns HTTP 202 with the
  * outcome resolved asynchronously over the WS card topic.
+ *
+ * M9 additions (append-only): `comments` on the card detail payload,
+ * and the D14 merge+worktree-removal step around `POST …/approve`
+ * (merge+remove first → promote; response gains a `worktree`
+ * summary — existing fields unchanged).
  *
  * Import semantics (documented limitation): `POST /api/projects/import`
  * runs the M3 `importProject` **inline and synchronously** (pre-pass +
@@ -135,7 +146,7 @@ function classifiedError(cause: unknown): Response {
     return error(message, 404);
   }
   if (
-    /Illegal card transition|Illegal card start|obligations not satisfied|at capacity/i.test(
+    /Illegal card transition|Illegal card start|obligations not satisfied|at capacity|refusing to merge|merge of .* failed/i.test(
       message,
     )
   ) {
@@ -162,6 +173,7 @@ interface RouteCache {
   attemptsByCard: ReturnType<ReaDb["db"]["prepare"]>;
   cardDetailInstances: ReturnType<ReaDb["db"]["prepare"]>;
   cardConfidence: ReturnType<ReaDb["db"]["prepare"]>;
+  commentsByCard: ReturnType<ReaDb["db"]["prepare"]>;
 }
 
 const routeByDb = new WeakMap<ReaDb, RouteCache>();
@@ -218,6 +230,9 @@ function routeCacheFor(reaDb: ReaDb): RouteCache {
     ),
     cardConfidence: db.prepare(
       "SELECT confidence FROM symbols WHERE project_id = ? AND logical_function_id = ? AND kind = 'function'",
+    ),
+    commentsByCard: db.prepare(
+      "SELECT * FROM diff_comments WHERE card_id = ? ORDER BY created_at, id",
     ),
   };
   routeByDb.set(reaDb, cache);
@@ -502,9 +517,9 @@ function graphForProject(ctx: RouteContext, projectId: string, url: URL): Respon
 }
 
 /**
- * Full card detail for the M8 static pane: card + per-instance
- * evidence + diff/proposals/gate/attempts/obligations. The M9 drawer
- * adds tabs on top; this is the base payload.
+ * Full card detail for the M9 drawer: card + per-instance evidence +
+ * diff/proposals/gate/attempts/obligations + inline diff comments.
+ * `comments` was appended in M9 (append-only; M8 consumers ignore it).
  */
 async function cardDetail(ctx: RouteContext, cardId: string): Promise<Response> {
   const card = getCard(ctx.db, cardId);
@@ -601,6 +616,16 @@ async function cardDetail(ctx: RouteContext, cardId: string): Promise<Response> 
     gate: lastGate,
     attempts,
     obligations: getObligationsByCard(ctx.db, cardId),
+    // M9 append: inline diff comments (created_at order) with camelCase
+    // aliases for the web drawer; `consumed_at` null while pending.
+    comments: (cache.commentsByCard.all(cardId) as Array<Record<string, unknown>>).map((r) => ({
+      id: r.id,
+      filePath: r.file_path,
+      lineNo: r.line_no,
+      body: r.body,
+      createdAt: r.created_at,
+      consumedAt: r.consumed_at ?? null,
+    })),
   });
 }
 
@@ -632,6 +657,97 @@ async function diffForCard(ctx: RouteContext, cardId: string): Promise<Response>
   }
   const obligations = getObligationsByCard(ctx.db, cardId);
   return json({ cardId, diff, proposals, gate: lastGate, attempts, obligations });
+}
+
+/**
+ * Best-known worktree identity for a card, for the M9 approve merge:
+ * `cards.worktree_path`/`branch_name` recorded by dispatch win; the
+ * `<dataDir>/worktrees/<cardId>` layout (M5 `worktreePathFor`) plus
+ * the `rea/fn-<slug>-s<stage>` branch (D7) are the documented
+ * fallback only when the card row carries neither field.
+ */
+function worktreeIdentity(
+  ctx: RouteContext,
+  card: NonNullable<ReturnType<typeof getCard>>,
+): { worktreePath: string; branchName: string } {
+  const worktreePath =
+    card.worktree_path !== null && card.worktree_path.length > 0
+      ? card.worktree_path
+      : join(ctx.config.dataDir, "worktrees", card.id);
+  const branchName =
+    card.branch_name !== null && card.branch_name.length > 0
+      ? card.branch_name
+      : `rea/fn-${card.id
+          .replace(/[^A-Za-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .toLowerCase()}-s${card.stage}`;
+  return { worktreePath, branchName };
+}
+
+/** Run one git argv through Bun.spawn resolution (merge helper). */
+async function gitArgv(
+  argv: string[],
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { exitCode: await proc.exited, stdout, stderr };
+}
+
+/** True when `ref` resolves in the repo at `repoPath` (argv git). */
+async function refExists(repoPath: string, ref: string): Promise<boolean> {
+  const result = await gitArgv(["git", "-C", repoPath, "rev-parse", "--verify", ref]);
+  return result.exitCode === 0;
+}
+
+/**
+ * D14 completion for POST approve: merge the card branch into the
+ * target repo, then remove its worktree (force — merged work is
+ * about to be deleted; the merge already preserved it). Returns a
+ * summary merged into the approve response; `worktree.path` is null
+ * when no worktree existed (Stage-1 cards carry no branch content —
+ * approve is still atomic promotion+export per M5).
+ *
+ * Ordering (documented): obligations pre-check → merge → M5 atomic
+ * promotion → worktree removal. A merge failure therefore leaves the
+ * card in `in_review` untouched (never half-approved); a post-merge
+ * promotion failure (only a race past the pre-check) leaves the merge
+ * in place but un-promoted — the operator re-approves to finish (UI
+ * surfaces the error). Never force-merges; never discards work.
+ */
+async function mergeAndCleanupWorktree(
+  ctx: RouteContext,
+  before: NonNullable<ReturnType<typeof getCard>>,
+): Promise<{
+  merged: boolean;
+  mergeSha: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+}> {
+  const project = getProject(ctx.db, before.project_id);
+  if (project === null) {
+    throw new Error(`approve: unknown project ${before.project_id}`);
+  }
+  const { worktreePath, branchName } = worktreeIdentity(ctx, before);
+  if (before.worktree_path === null && !existsSync(worktreePath)) {
+    // No worktree ever existed for this card (direct registry approve):
+    // nothing to merge or remove — explicitly not an error.
+    return { merged: false, mergeSha: null, worktreePath: null, branchName: null };
+  }
+  if (!(await refExists(project.target_repo_path, branchName))) {
+    return { merged: false, mergeSha: null, worktreePath: null, branchName: null };
+  }
+  const merge = await mergeWorktreeBranch(project.target_repo_path, branchName);
+  const inside = await isInsideWorkTree(worktreePath).catch(() => false);
+  if (inside) {
+    await removeWorktree(project.target_repo_path, worktreePath, branchName, {
+      force: true,
+      deleteBranch: true,
+    });
+  }
+  return { merged: true, mergeSha: merge.mergeSha, worktreePath, branchName };
 }
 
 async function runCardHandler(ctx: RouteContext, cardId: string, req: Request): Promise<Response> {
@@ -779,6 +895,28 @@ async function approveCardHandler(
   const before = getCard(ctx.db, cardId);
   if (before === null) return error(`unknown card: ${cardId}`, 404);
   try {
+    // D14 ordering: obligations pre-check FIRST (a 409 here leaves the
+    // card, symbols, exports, and worktree completely untouched —
+    // the registry re-checks inside its transaction as defense in
+    // depth), then merge the card branch (refuses dirty/conflict main
+    // trees without touching the card), then the M5 atomic
+    // promotion+export+unlock, then worktree removal. A race between
+    // the pre-check and the registry check is the only way promotion
+    // can throw after the merge; re-approving then finishes cleanly
+    // (the merge is already up to date). `merged`/`worktree`
+    // summarize what actually happened.
+    const hasOverride = overrideRaw !== undefined && overrideRaw.length > 0;
+    if (!hasOverride) {
+      const blocking = getObligationsByCard(ctx.db, cardId).filter((o) => o.status !== "satisfied");
+      if (blocking.length > 0) {
+        return classifiedError(
+          new Error(
+            `approveCardProposals: obligations not satisfied for card ${cardId}: ${blocking.map((o) => `${o.kind}=${o.status}`).join(", ")} (record an explicit override to proceed)`,
+          ),
+        );
+      }
+    }
+    const worktree = await mergeAndCleanupWorktree(ctx, before);
     const summary = approveCardProposals(
       ctx.db,
       cardId,
@@ -799,7 +937,7 @@ async function approveCardHandler(
       ctx.broadcastBoard(before.project_id, event);
       ctx.broadcastCard(cardId, event);
     }
-    return json({ from, to, ...summary });
+    return json({ from, to, worktree, ...summary });
   } catch (cause) {
     return classifiedError(cause);
   }

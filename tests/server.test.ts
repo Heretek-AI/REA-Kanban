@@ -6,6 +6,7 @@ import { type ReaConfig, reaConfigSchema } from "../src/config";
 import { openDatabase, type ReaDb } from "../src/db/client";
 import {
   addMember,
+  getObligationsByCard,
   insertBinary,
   insertCallEdge,
   insertCard,
@@ -13,9 +14,12 @@ import {
   insertLogicalFunction,
   insertProject,
   insertSymbol,
+  upsertObligation,
 } from "../src/db/queries";
+import { createWorktree } from "../src/git/worktree";
 import { transitionCard } from "../src/scheduler/state-machine";
 import { createServer, type ServerHandle } from "../src/server/index";
+import { proposeSymbol } from "../src/symbols/registry";
 
 /**
  * M8 server suite (spec §7 M8 acceptance): ephemeral port
@@ -436,5 +440,245 @@ describe("M8 server", () => {
     transitionCard(reaDb, "lf-main:s1", "in_progress");
     const res = await fetch(`${baseUrl}/api/projects`);
     expect(res.status).toBe(200);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M9 additions (appended; the 13 M8 tests above are untouched)
+// ---------------------------------------------------------------------------
+
+/** Run one git argv to completion in the test target repo. */
+async function runGitM9(argv: string[], cwd?: string): Promise<string> {
+  const proc = Bun.spawn(argv, {
+    ...(cwd !== undefined ? { cwd } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const code = await proc.exited;
+  if (code !== 0)
+    throw new Error(`git ${argv.slice(1).join(" ")} failed (${code}): ${stderr}${stdout}`);
+  return stdout;
+}
+
+/** Init (once per test) the M8 fixture target as a real git repo. */
+async function initTargetGit(): Promise<string> {
+  const targetRepo = join(tmp, "target");
+  const done = join(targetRepo, ".rea-kanban-m9-init");
+  if (existsSync(done)) return targetRepo;
+  mkdirSync(targetRepo, { recursive: true });
+  await runGitM9(["git", "init", "--quiet", targetRepo]);
+  await runGitM9(["git", "-C", targetRepo, "config", "user.email", "m9@test.local"]);
+  await runGitM9(["git", "-C", targetRepo, "config", "user.name", "M9 Test"]);
+  writeFileSync(join(targetRepo, "hello.txt"), "hello\n", "utf8");
+  writeFileSync(done, "gitignored marker\n", "utf8");
+  // The marker must be committed too: an untracked file makes the main
+  // worktree dirty, and approve's mergeWorktreeBranch rightly refuses.
+  await runGitM9(["git", "-C", targetRepo, "add", "hello.txt", ".rea-kanban-m9-init"]);
+  await runGitM9(["git", "-C", targetRepo, "commit", "--quiet", "-m", "initial"]);
+  return targetRepo;
+}
+
+/** Propose a resolvable symbol for the leaf card (D23 anchors via fixture instances). */
+function proposeLeaf(): { ok: boolean; proposalId?: string } {
+  const result = proposeSymbol(
+    reaDb,
+    {
+      cardId: "lf-leaf:s1",
+      kind: "function",
+      proposedName: "leafSymbol",
+      cSignature: "int leaf(void)",
+      summary: "m9 fixture proposal",
+      evidence: {
+        anchors: [
+          { binary_sha256: LINUX_SHA, address: "0x401000", disasm_offset: 0 },
+          { binary_sha256: WIN_SHA, address: "0x1401000", disasm_offset: 0 },
+        ],
+      },
+    },
+    { now: TS, id: "prop:m9:leaf" },
+  );
+  return result.ok ? { ok: true, proposalId: result.proposalId } : { ok: false };
+}
+
+describe("M9 approve flow (StubRunner-seeded)", () => {
+  test("POST approve promotes symbols, regenerates exports, unlocks callers, removes worktree", async () => {
+    const targetRepo = await initTargetGit();
+    const proposal = proposeLeaf();
+    expect(proposal.ok).toBe(true);
+
+    // Real card worktree on the D7 branch (dirty → the approve merge
+    // path must commit nothing extra; the branch itself is the merge
+    // source). Clean worktree so removeWorktree's dirty refusal is
+    // not the thing being tested here.
+    const worktreePath = join(tmp, "data", "worktrees", "lf-leaf:s1");
+    const branchName = "rea/fn-leafSymbol-s1";
+    await createWorktree(targetRepo, worktreePath, branchName, "HEAD");
+    reaDb.db
+      .prepare("UPDATE cards SET worktree_path = ?, branch_name = ? WHERE id = ?")
+      .run(worktreePath, branchName, "lf-leaf:s1");
+
+    // Callers: lf-cycle-a:s1 is `blocked` behind lf-leaf (0x401200 →
+    // 0x401000) until leaf is approved (M8 fixture seeds it blocked).
+    const before = reaDb.db
+      .prepare("SELECT status FROM cards WHERE id = ?")
+      .get("lf-cycle-a:s1") as { status: string };
+    expect(before.status).toBe("blocked");
+
+    const res = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      from: string;
+      to: string;
+      promoted: Array<{ canonicalName: string }>;
+      unblocked: number;
+      exportSha256: Record<string, string>;
+      worktree: { merged: boolean; worktreePath: string | null };
+    };
+    expect(body.from).toBe("in_review");
+    expect(body.to).toBe("approved");
+    expect(body.promoted.map((p) => p.canonicalName)).toEqual(["leafSymbol"]);
+
+    // Symbols promoted (canonical row exists).
+    const symbol = reaDb.db
+      .prepare(
+        "SELECT canonical_name FROM symbols WHERE project_id = 'p1' AND logical_function_id = 'lf-leaf' AND kind = 'function'",
+      )
+      .get() as { canonical_name: string } | null;
+    expect(symbol?.canonical_name).toBe("leafSymbol");
+
+    // Exports regenerated into the temp target repo.
+    const symbolsJsonPath = join(targetRepo, "rea", "symbols.json");
+    expect(existsSync(symbolsJsonPath)).toBe(true);
+    expect(body.exportSha256["symbols.json"]).toBeDefined();
+    // rea/symbols.json is `{schema, symbols:[...]}` (exporter.ts).
+    const symbolsJson = JSON.parse(await Bun.file(symbolsJsonPath).text()) as {
+      symbols: Array<Record<string, unknown>>;
+    };
+    expect(symbolsJson.symbols.some((s) => s.canonical_name === "leafSymbol")).toBe(true);
+
+    // Callers unlocked: the blocked caller became ready (per-card
+    // unlock fires on leaf approval — recomputeUnblockedCards, D8/D9).
+    const cycleAfter = reaDb.db
+      .prepare("SELECT status FROM cards WHERE id = ?")
+      .get("lf-cycle-a:s1") as { status: string };
+    expect(cycleAfter.status).toBe("ready");
+
+    // Worktree removed by the D14 cleanup.
+    expect(body.worktree.merged).toBe(true);
+    expect(existsSync(worktreePath)).toBe(false);
+  });
+
+  test("POST approve blocked by failed obligation → 409; overrideReason → 200 + recorded", async () => {
+    const targetRepo = await initTargetGit();
+    const proposal = proposeLeaf();
+    expect(proposal.ok).toBe(true);
+    // Force the signature obligation failed (ledger precondition, D23).
+    upsertObligation(reaDb, {
+      id: "obl:lf-leaf:s1:signature",
+      card_id: "lf-leaf:s1",
+      kind: "signature",
+      status: "failed",
+      detail_json: JSON.stringify({ detail: "m9 forced failure" }),
+      updated_at: TS,
+    });
+
+    const blockedRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(blockedRes.status).toBe(409);
+    const blockedBody = (await blockedRes.json()) as { error: string };
+    expect(blockedBody.error).toContain("obligations not satisfied");
+    expect(blockedBody.error).toContain("signature=failed");
+
+    // Nothing promoted by the blocked attempt.
+    const beforeSymbol = reaDb.db
+      .prepare(
+        "SELECT canonical_name FROM symbols WHERE project_id = 'p1' AND logical_function_id = 'lf-leaf' AND kind = 'function'",
+      )
+      .get() as { canonical_name: string } | null;
+    expect(beforeSymbol?.canonical_name).toBe("github.com/x/leaf");
+
+    const overrideRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ overrideReason: "human reviewed — safe to approve" }),
+    });
+    expect(overrideRes.status).toBe(200);
+
+    // Override recorded on the obligation (detail observable via API).
+    const detailRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1`);
+    const detail = (await detailRes.json()) as {
+      obligations: Array<Record<string, unknown>>;
+    };
+    const sig = detail.obligations.find((o) => o.kind === "signature");
+    expect(sig?.status).toBe("satisfied");
+    const detailJson = JSON.parse(String(sig?.detail_json ?? "{}")) as Record<string, unknown>;
+    expect(detailJson.override).toBe(true);
+    expect(detailJson.reason).toContain("human reviewed");
+
+    const afterSymbol = reaDb.db
+      .prepare(
+        "SELECT canonical_name FROM symbols WHERE project_id = 'p1' AND logical_function_id = 'lf-leaf' AND kind = 'function'",
+      )
+      .get() as { canonical_name: string } | null;
+    expect(afterSymbol?.canonical_name).toBe("leafSymbol");
+    expect(existsSync(join(targetRepo, "rea", "symbols.json"))).toBe(true);
+
+    // The ledger helper agrees with the API projection.
+    expect(
+      getObligationsByCard(reaDb, "lf-leaf:s1").some(
+        (o) => o.kind === "signature" && o.status === "satisfied",
+      ),
+    ).toBe(true);
+  });
+
+  test("diff comment round-trip: POST → detail unconsumed → bundle-assemble consumed", async () => {
+    const targetRepo = await initTargetGit();
+    const postRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/comments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filePath: "hello.txt", lineNo: 1, body: "please fix typo" }),
+    });
+    expect(postRes.status).toBe(201);
+
+    const detailRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1`);
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      comments: Array<{
+        id: string;
+        filePath: string;
+        lineNo: number;
+        body: string;
+        consumedAt: string | null;
+      }>;
+    };
+    expect(detail.comments.length).toBe(1);
+    expect(detail.comments[0]?.body).toBe("please fix typo");
+    expect(detail.comments[0]?.consumedAt).toBeNull();
+
+    // Consume via the real assembler (M5): the next bundle inlines
+    // the comment and stamps consumed_at exactly once (D21).
+    const { assembleBundle } = await import("../src/context/assembler");
+    const worktreePath = join(tmp, "data", "worktrees", "lf-leaf:s1");
+    await createWorktree(targetRepo, worktreePath, "rea/fn-leafSymbol-s1", "HEAD");
+    const bundle = assembleBundle(reaDb, "lf-leaf:s1", worktreePath, config);
+    expect(bundle.bundleSha256.length).toBeGreaterThan(0);
+
+    const afterRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1`);
+    const after = (await afterRes.json()) as {
+      comments: Array<{ id: string; consumedAt: string | null }>;
+    };
+    expect(after.comments[0]?.consumedAt).not.toBeNull();
   });
 });
