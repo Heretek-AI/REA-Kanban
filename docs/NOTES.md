@@ -1,0 +1,554 @@
+# REA-Kanban — M0 Spike Notes
+
+> Generated during M0 (branch `feat/initial-mvp`, HEAD `a388568`). Every claim
+> below cites a verbatim command output captured live on this machine.
+> Anything not run, failed, or timed out is marked `NOT VERIFIED` with the
+> exact error. No magpie binary was ever executed (tools only parsed them).
+
+## Toolchain (M0.1) — verbatim
+
+```text
+$ bun --version
+1.4.4
+exit:0
+
+$ git --version
+git version 2.56.1
+exit:0
+
+$ lefthook --version
+lefthook version 2.2.4
+exit:0
+
+$ opencode --version
+opencode v2.5.0
+exit:0
+
+$ claude --version
+2.1.332 (Claude Code)
+exit:0
+
+$ docker --version
+Docker version 29.10.1, build 1.fc46
+exit:0
+
+$ podman --version
+podman version 6.2.1
+exit:0
+
+$ node --version
+v26.13.1
+exit:0
+
+$ go version
+go version go1.27.4-X:nodwarf5 linux/amd64
+exit:0
+
+$ gopls version
+golang.org/x/tools/gopls v0.24.0
+exit:0
+
+$ cc --version (first line)
+cc (GCC) 16.2.1 20261204 (Red Hat 16.2.1-5)
+exit:0
+```
+
+Branch: `feat/initial-mvp` at `a388568 docs(spec): lock REA-Kanban v2 architecture after 8 grilling rounds`.
+`.gitignore` created with a single line `.scratch/` (verified: `git check-ignore -v .scratch/` → `.gitignore:1:.scratch/`).
+
+| Tool | Expected (spec §3.1) | Observed | Match |
+| --- | --- | --- | --- |
+| Bun | 1.4.4 | 1.4.4 | yes |
+| Git | 2.56.1 | 2.56.1 | yes |
+| Lefthook | 2.2.4 | 2.2.4 | yes |
+| OpenCode | 2.5.0 | v2.5.0 | yes |
+| Claude Code | 2.1.332 | 2.1.332 | yes |
+| Docker | 29.10.1 | 29.10.1 | yes |
+| Podman | 6.2.1 | 6.2.1 | yes |
+| Go (host) | — | go1.27.4-X:nodwarf5 | n/a |
+| gopls (host) | — | v0.24.0 (present) | n/a |
+
+---
+
+## Spike A — `bun:sqlite` STRICT + WAL + `transaction().immediate()` — PASS
+
+File: `.scratch/spike-a.ts`. Command: `bun run .scratch/spike-a.ts`.
+
+```text
+opened: /tmp/opencode/spike-a.db
+journal_mode: {"journal_mode":"wal"}
+STRICT table created: t
+STRICT_REJECT: PASS -> cannot store TEXT value in INTEGER column t.n
+immediate transaction returned: 42
+rows: [{"id":"a","n":21},{"id":"b","n":5}]
+ROLLBACK: PASS -> forced rollback
+count after rollback (expect 2): 2
+UNIQUE: PASS -> UNIQUE constraint failed: u.v
+SPIKE_A_DONE
+EXIT:0
+```
+
+Confirmed on Bun 1.4.4: WAL mode, STRICT rejection of TEXT into INTEGER,
+`db.transaction(fn).immediate()` commit + rollback semantics, UNIQUE conflict.
+
+## Spike B — git worktree + lefthook + stop-verify-gate — PASS
+
+Temp repo + linked worktree under `.scratch/spike-b/` (minimal scratch-only
+`lefthook.yml` with a `true` smoke command).
+
+```text
+$ lefthook run pre-commit   (cwd=.scratch/spike-b/linked, staged change.txt)
+✔️ smoke (0.00 seconds)
+exit: 0
+LEFTHOOK_LINKED_EXIT:0
+```
+
+Fleet hook `../github/templates/claude/hooks/stop-verify-gate.sh` run with
+argv `bash <hook>`, stdin JSON payloads, `CLAUDE_PROJECT_DIR` set:
+
+```text
+GOOD linked worktree, stop_hook_active=false, clean staged file  -> exit 0
+STOP_ACTIVE linked worktree (stop_hook_active=true)              -> exit 0
+BAD linked worktree with /home/john path + debugger; in bad.ts   -> exit 2
+  stderr: BLOCKED by Heretek-AI stop-verify-gate: Clean up these hygiene issues before finishing:
+    - machine-local path in bad.ts
+    - leftover debug breakpoint in bad.ts
+GOOD again after cleanup                                          -> exit 0
+GOOD main repo clean                                              -> exit 0
+EMPTY STDIN linked                                                -> exit 0
+```
+
+Lefthook works inside a linked worktree; the stop-gate blocks bad payloads
+(exit 2) and passes good ones (exit 0). Matches spec §5.1 carried facts.
+
+## Spike C — GHCR image + REA doctor + MCP catalog + tiny-ELF round-trip — PASS
+
+Pull (background job, ~2 min for 13.3 GB image):
+
+```text
+$ docker images --digests ghcr.io/alexmi256/rea-agent-ghidra:7.0.0-linux-amd64
+REPOSITORY                           TAG                 DIGEST                                                                    IMAGE ID       CREATED      SIZE
+ghcr.io/alexmi256/rea-agent-ghidra   7.0.0-linux-amd64   sha256:085fb81c08838789dbdd576576a6163e36f8d3bcef2e23671b6da82fab4a9cdb   085fb81c0883   8 days ago   13.3GB
+PULL_EXIT:0
+```
+
+**Pinned digest for M1 config:** `ghcr.io/alexmi256/rea-agent-ghidra@sha256:085fb81c08838789dbdd576576a6163e36f8d3bcef2e23671b6da82fab4a9cdb`
+
+Image facts (verified live): `REA_PACKAGE_VERSION=7.0.0`, `NODE_VERSION=24.22.3`,
+`JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64`, `REA_ENGINE=ghidra`,
+`REA_MCP_INPUT_SCHEMA_PROFILE=compact`, entrypoint `/usr/local/bin/rea-agent-entrypoint`,
+default cmd `sleep infinity`, image user `rea` (uid 1000).
+
+`rea doctor --json` (one-shot container run, exit 0) key facts:
+
+- `healthy:false` overall only because optional providers are absent
+  (IDA not configured, Kuna not installed, Hopper missing, skill missing).
+- Ghidra provider: `configured:true, available:true, providerVersion:"12.2"`,
+  all 8 checks healthy (configuration/platform/architecture/installation/
+  version/headless/native_decompiler/java `25.0.5.1`).
+- Identity: `cli_package_version":"7.0.0"`, catalog counts
+  `cli_commands:217, mcp_tools:274, mcp_prompts:6`,
+  `tools_sha256: b70ff6c041303a38633a5d6ca8d014276e52af98f08fa7b816c03a2422c74ead`.
+- Full output saved to `.scratch/rea-doctor.json` (6797 bytes).
+
+Container: `docker run -d --name rea-agent-ghidra --user 1000:1000` with
+bind mounts `.scratch/fixtures/magpie-v0.1.6047:/targets:ro,z` and
+`.scratch/rea-work:/work-rw:z`.
+
+> **SELinux finding (load-bearing for M1/M3):** without `:z`, bind-mounted host
+> dirs (`user_home_t`) are unreadable inside the container even as root
+> (`ls: cannot open directory '/targets/': Permission denied`, host
+> `getenforce` = `Enforcing`). With `:z` (shared relabel) access works.
+> Note: `:z` relabelled the two host dirs to `container_file_t` — acceptable
+> while they hold only fixtures/scratch; orchestrator may restore context
+> (`restorecon -R`) afterwards if desired. UID/GID 1000 works for the rw mount.
+
+MCP handshake (`docker exec -i rea-agent-ghidra rea mcp`, stdio JSON-RPC):
+
+```text
+initialize -> protocolVersion 2024-11-05, serverInfo {"name":"rea","version":"7.0.0"},
+  capabilities {completions, prompts{listChanged}, resources{listChanged}, tools{listChanged}}
+tools/list -> 274 tools
+```
+
+Full catalog captured to `tests/fixtures/rea-tools-list.json` (683,282 bytes).
+Relevant exact tool names/shapes (from the live catalog):
+
+- `open_binary` — required `path` (non-empty, no NUL); optional `provider_id`
+  (`"auto"` or `^[a-z][\-0-9a-z]*$`), `format`, `architecture`, `entry_point`,
+  `base_address`, `snapshot_path`. `additionalProperties:false`.
+- `analyze_function` — required `procedure` (symbol name or address string);
+  optional `detail` ∈ {`summary` (default), `complete`}.
+- `binary_session`, `close_binary` (optional `snapshot_path`, `overwrite`),
+  `list_procedures`, `list_strings`, `list_names`, `list_segments`,
+  `procedure_info`, `procedure_pseudo_code`, `procedure_assembly`,
+  `procedure_callees`, `procedure_callers`, `procedure_references`, `xrefs`,
+  `search_procedures`, `search_strings`, `get_call_graph`, `batch_decompile`,
+  `decompile_all`, `inspect_analysis_view`, `get_evidence_bundle`,
+  `inspect_go_binary`, `compare_functions`, `match_native_functions`.
+- **No p-code / HighSymbol tools exist** (name search for `pcode`, `p_code`,
+  `high` → empty). P-code evidence is only reachable *inside* dossier facets
+  (`native_value_flow`) returned by `analyze_function detail=complete`.
+  Per D24: REA p-code/HighSymbol features are used only if exposed — they are
+  exposed only as dossier facets, never as standalone tools.
+
+Tiny-ELF round-trip (`.scratch/tiny.c` compiled `cc -O0 -g` →
+`.scratch/tiny-elf`, sha256 `74a44c15…d053028f6fff10c11d69`, copied to
+`/work-rw/tiny-elf` in-container):
+
+```text
+open_binary {path:"/work-rw/tiny-elf", provider_id:"ghidra"}  elapsed 0.9s
+  -> {"result":{"path":"/work-rw/tiny-elf","sha256":"74a44c15...","kind":"executable","format":"elf","architecture":"x86_64"}}
+list_procedures {}                                            elapsed 8.0s (server durationMs 7997.22)
+  -> evidence bundle; normalized_result entries like
+     {"address":"0x401136","value":"add",...}, externals as EXTERNAL:0xN
+analyze_function {procedure:"main"} (detail default=summary) elapsed 0.05s
+  -> summary view only (facets retained server-side; NOT the full dossier)
+analyze_function {procedure:"main", detail:"complete"}       elapsed 7.96s (durationMs 7957)
+  -> full dossier keys: procedure, pseudocode, assembly, comments, callers,
+     callees, incoming_references, outgoing_references, unresolved_calls,
+     referenced_strings, referenced_names, basic_blocks, native_api,
+     native_value_flow, facet_availability, limitation_codes, limitations
+     procedure.signature = "int main(void)"; pseudocode includes
+     "uVar1 = add(2,3); printf(\"%d\\n\",(ulong)uVar1); return 0;"
+close_binary {}                                               -> {"result":null}
+```
+
+Raw transcripts: `.scratch/mcp-tiny-raw.ndjson`,
+`.scratch/mcp-analyze-complete.ndjson`. **Lesson for M3:** always request
+`detail:"complete"`; the default summary withholds pseudocode.
+
+## Spike D — magpie fixtures + REA sizing (D-a) + pre-pass bake-off (D-b)
+
+### D-b setup: fixtures, hashes, zero-dep probe
+
+Downloaded to `.scratch/fixtures/magpie-v0.1.6047/` (all three assets):
+
+```text
+f9e50e654c5d57ae32a796c7f01a026c24c8cd1bbf71b65f944cbf4a25d063af  magpie-linux-amd64      (114264728 bytes)
+ba42bacbf8d7c3dd45cd22d9d9119c90a8ea74431d6ff3ca3eebd14ef0827780  magpie-windows-amd64.exe (119624192 bytes)
+fdce5a0afef0abe331c1ffa536efd503904130cd35b2842755e464caf0e5aa4b  source-v0.1.6047.zip     (116224195 bytes)
+```
+
+Manifest written to `.scratch/fixtures/magpie-v0.1.6047/SHA256SUMS.txt`.
+The magpie binaries were **never executed** in any spike.
+
+Zero-dep probe (`go version -m`, exit 0 on both; reads buildinfo only):
+
+```text
+magpie-linux-amd64:       go1.26.8  mod github.com/yetone/magpie v0.1.6047
+magpie-windows-amd64.exe: go1.26.8  mod github.com/yetone/magpie v0.1.6047
+file linux: ELF 64-bit LSB executable, x86-64, ... stripped, BuildID[sha1]=08b14393...
+```
+
+Go version **1.26.8** (not the Go 1.27 cliff in REA #2297 — both tools below
+handle it). Method used: `go version -m` (go available on host).
+
+### D-b tools (checksum-pinned, in `.scratch/tools/`)
+
+| Tool | Version | Artifact | SHA-256 |
+| --- | --- | --- | --- |
+| GoReSym | v3.4.1 (Mandiant, MIT) | `GoReSym-linux.zip` (3,503,853 B) | zip `a5571248…`; binary `821cb44d…` |
+| unstrip | 2.2.0 (riven-labs, Apache-2.0) | `unstrip-v2.2.0-x86_64-unknown-linux-gnu.tar.gz` | `7b2ed269…` (matches published `SHA256SUMS`) |
+
+Full hashes: GoReSym zip `a557124857f95a589f8ce3525119c2d18c7c7fc7c4225c92ff94e3effb38748d`;
+GoReSym binary `821cb44d7bc139a46ff213fbd26ab42e76017c525c71876104708d61c68dd416`;
+unstrip tarball `7b2ed269cac477fbee36a06b0332a211e8b4fafb038de77d4133f2643045d5fa`;
+unstrip binary `1514cd718774171ad906d32a77352472b1c847b28ee9005475458df7deced249`.
+
+Why `riven-labs/unstrip`: GitHub search `unstrip in:name language:Go` found it
+(“Recover symbols, types, interfaces, and method signatures from stripped Go
+binaries”, 17 stars, Apache-2.0). No other same-name Go candidate exists.
+
+### D-b results (both tools, both binaries)
+
+`unstrip --info`: Linux `functions: 83980`, pclntab `0x3cb2a20 (35666 KB)`,
+garble `clean (confidence 1.00)`, `CGO_ENABLED=1`; Windows `functions: 84937`,
+pclntab `0x3e30d80 (53137 KB)`, `CGO_ENABLED=0`. Elapsed 0.3s / 0.8s, exit 0.
+
+```text
+unstrip (default listing)  linux: 0.9s exit 0, 83980 lines -> .scratch/unstrip-linux.txt
+unstrip (default listing)  win:   1.2s exit 0, 84937 lines -> .scratch/unstrip-win.txt
+GoReSym -t -p              linux: 23.5s exit 0, 609765864 bytes -> .scratch/goresym-linux.json
+GoReSym -t -p              win:   14.4s exit 0, 618200621 bytes -> .scratch/goresym-win.json
+```
+
+Parsed metrics (names normalized to bare `pkg.Func(args)` form for unstrip;
+GoReSym `FullName` is already bare):
+
+| Metric | unstrip Linux | unstrip Win | GoReSym Linux | GoReSym Win |
+| --- | --- | --- | --- | --- |
+| Total functions | 83,978 | 84,934 | 67,571 (`UserFunctions`) | 68,100 |
+| `FUN_` names (unnamed) | 0 | 0 | 0 | 0 |
+| Named fraction | 100% | 100% | 100% | 100% |
+| Own module (`github.com/yetone/magpie`) | 37,567 | 37,691 | 37,567 | 37,691 |
+| Signature-bearing | 25,675 (30.6%) | 26,430 (31.1%) | 0 (names only; types separate) | 0 |
+| Types recovered | via `--types` (not counted) | — | 996,709 | 1,002,915 |
+| Files | (in listing) | — | 4,936 | 5,000 |
+| Cross-binary Jaccard (bare names) | 0.9291 (∩81,269 ∪87,442) | — | 0.9411 (∩65,777 ∪69,894) | — |
+| Cross-binary only-Linux / only-Win | 2,634 / 3,569 | — | 1,794 / 2,323 | — |
+
+Notes:
+
+- GoReSym `StdFunctions` is `null` with `-t -p` (no `-d`); its single
+  `UserFunctions` list mixes own + stdlib (own-module count above uses the
+  `github.com/yetone/magpie` prefix). unstrip lists similarly combined names
+  plus file attribution; its stdlib/own split uses the same prefix rule.
+- unstrip signature recovery = inline Go-syntax signatures on method/stdlib
+  lines (30.6%/31.1%); GoReSym recovers signatures only via its separate
+  `Types` reconstruction (996,709 types).
+- Both tools agree exactly on own-module counts per binary (37,567 / 37,691),
+  which strongly validates the counts.
+- GoReSym total (67,571) < unstrip total (83,978): unstrip enumerates more
+  pclntab entries (including compiler-generated wrappers). For D22 card
+  seeding the own-module sets are identical, so the difference is stdlib-side
+  enumeration depth, not own-code coverage.
+
+### D-b `diec` — NOT VERIFIED
+
+`diec` is not installed (`which diec` → not found). Download attempts
+(stopped after 3 identical failures per the hard rule):
+
+1. `curl https://api.github.com/repos/horsicq/Detect-It-Easy/releases/latest` → `HTTP 404` `{"message":"Not Found",...}`.
+2. Same for `horsicq/detect-it-easy` → `HTTP 404`.
+3. Repo search confirms `horsicq/Detect-It-Easy` exists and tags resolve,
+   but `/releases/latest` still returns 404 (releases are not served via the
+   GitHub Releases API for this repo).
+
+Exact blocker: `GET /repos/horsicq/Detect-It-Easy/releases/latest` → 404.
+`diec` fingerprinting is therefore `NOT VERIFIED` for M0; M3 should pin a
+`diec` release obtained via the project's own download page or drop the
+optional fingerprint (it is not load-bearing for D22).
+
+### D-a REA sizing on magpie — FAIL within allocated budgets (3 attempts; owner decision required before M3)
+
+Driver `.scratch/spike-d-rea.py` (argv `docker exec -i -e GHIDRA_HEADLESS_MAXMEM=4G
+rea-agent-ghidra rea mcp`, 1800s per-call timeouts):
+
+```text
+[open_binary] elapsed=1.0s len=562 timeout=False
+open result: {"result": {"path": "/targets/magpie-linux-amd64", "sha256": "f9e50e65...", "kind": "executable", "format": "elf", "architecture": "x86_64"}}
+[list_procedures] elapsed=331.9s len=137778 timeout=False
+[list_strings] elapsed=0.0s len=137772 timeout=False
+```
+
+Both listing calls returned the same structured error (`isError:true`):
+
+```text
+{"error":{"code":"provider_timeout","category":"timeout","message":"Ghidra did not finish
+importing and analyzing the target within its configured 330000 ms startup deadline
+(REA_GHIDRA_STARTUP_TIMEOUT_MS). Ghidra's output for this operation is incomplete. No
+OutOfMemoryError was confirmed; ...","retryable":true,"remediation":{"action":"Large
+binaries can need longer: use update_analysis_settings with setting
+ghidra.startup_timeout_ms and action set above 330000, or set
+REA_GHIDRA_STARTUP_TIMEOUT_MS in the launch environment ...",...}},
+"recovery":{"kind":"inspect_timeout_state","operation":"list_procedures","timeout_ms":330000}}
+```
+
+Server log confirms: `list_procedures durationMs 331851.82 status:error`.
+Evidence of progress before the deadline (in-container Ghidra log):
+`GolangSymbolAnalyzer Fixed 5316 Go function signatures from runtime snapshot
+signatures` + `Fixed 24533 Go function signatures from method info` — Go 1.26.8
+symbols ARE legible to Ghidra 12.2 (no REA #2297-style refusal), and the JVM ran
+with `-Xmx4G` (the `GHIDRA_HEADLESS_MAXMEM=4G` env was honoured). The repeated
+`Symbol name exceeds maximum length of 2000` markup errors are non-fatal
+(Ghidra's own 2000-char symbol limit vs ~3760-char Go generic instantiations).
+
+**Attempt 2:** `REA_GHIDRA_STARTUP_TIMEOUT_MS=1800000`, `GHIDRA_HEADLESS_MAXMEM=4G`.
+`open_binary` succeeded in 0.2s. `list_procedures` failed after 1178.5s with:
+
+```text
+{"error":{"code":"resource_constraint","category":"resource_constraint","message":"Ghidra's
+operation-scoped process output reports java.lang.OutOfMemoryError: Java heap space...
+","retryable":false,"remediation":{"action":"...consider increasing
+GHIDRA_HEADLESS_MAXMEM or disabling expensive analyzers..."}},"details":{"operation":
+"list_procedures","resource":"memory","reported_limits":{"configured_jvm_max_heap":"4G"}}}
+```
+
+The subsequent `list_strings` call never returned in that wedged session; the
+driver was terminated (exit 143). The container itself remained healthy.
+
+**Attempt 3 (final allocated REA attempt):** `REA_GHIDRA_STARTUP_TIMEOUT_MS=1800000`,
+`GHIDRA_HEADLESS_MAXMEM=8G`. `inspect_analysis_settings` confirmed
+`value=1800000, launch_value=1800000, default_value=330000`. Verbatim driver log:
+
+```text
+[inspect_analysis_settings] elapsed=0.8s len=4229 timeout=False
+[open_binary] elapsed=0.2s len=562 timeout=False
+>>> {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_procedures","arguments":{}}}
+RECV TIMEOUT 1800
+[list_procedures] elapsed=1800.0s len=0 timeout=True
+>>> {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_strings","arguments":{}}}
+[list_strings] elapsed=2.6s len=162378 timeout=False
+{"level":40,...,"tool":"list_procedures","durationMs":1802560.17,"status":"error",...}
+{"level":40,...,"tool":"list_strings","durationMs":2559.37,"status":"error",...}
+```
+
+The delayed `id=5` error payload is parseable in
+`.scratch/rea-magpie3-strings.ndjson` after the retained stdout prefix:
+
+```text
+{"error":{"code":"provider_timeout","category":"timeout","message":"Ghidra did not
+finish importing and analyzing the target within its configured 1800000 ms startup
+deadline (REA_GHIDRA_STARTUP_TIMEOUT_MS)... No OutOfMemoryError was confirmed;...",
+"retryable":true,...},"recovery":{"kind":"inspect_timeout_state",
+"operation":"list_strings","timeout_ms":1800000},
+"details":{"operation":"list_strings",...,"diagnostics":{...,
+"configured_jvm_max_heap":"8G",...,"observed_oome":[],"failure_kind":"timeout",
+"failure_message":"Ghidra startup deadline elapsed"}}}
+```
+
+The inner Ghidra log reached `Go strings found: 43937` but auto-analysis still had
+not completed at 1800s. There is therefore no successful REA whole-dump for magpie
+to measure: dump bytes, Ghidra function count, `FUN_` fraction, and cross-binary
+REA match are all **NOT VERIFIED**, not zero. The local pre-pass counts in D-b
+(83,978 Linux / 84,934 Windows) are not a substitute for REA/Ghidra counts.
+
+Hypotheses supported by the three attempts: (1) default REA startup budget is far
+too small; (2) 4G heap OOMs before analysis finishes; (3) even 8G heap needs
+>1800s for this 114 MB Go binary with default analyzers. Possible remedies for
+owner discussion include raising both startup timeout and heap further,
+`REA_GHIDRA_DISABLED_ANALYZERS`, checkpoint/project reuse
+(`REA_GHIDRA_CHECKPOINT_DIR` / `REA_GHIDRA_PROJECT_PATH`), or a hand-written
+fallback dumper. Per §3.2/§7, **stop before M3 and obtain an owner decision**;
+do not silently substitute another decompilation path.
+
+## Spike E — agent CLI NDJSON samples — PASS (with sanitization note)
+
+```text
+$ opencode run --format json "reply ok"        exit 0, 1026 bytes, 3 lines
+$ claude -p --output-format stream-json --verbose "reply ok"   exit 0, 39084 bytes, 11 lines
+```
+
+- OpenCode sample → `tests/fixtures/opencode-sample.ndjson`:
+  `(step_start,1) (text,1) (step_finish,1)`; text part `"ok"`.
+- Claude sample → `tests/fixtures/claude-sample.ndjson`:
+  `(system,hook_started,4) (system,hook_response,4) (system,init,1)
+  (assistant,1) (result,success,1)`; `result.is_error=false`, `stop_reason=end_turn`.
+  Commands and traps confirmed: `--verbose` required (used), no `--command`
+  with opencode JSON (not used).
+
+> **Sanitization (documented):** the raw Claude capture embeds 16 occurrences
+> of the machine-local home prefix from local SessionStart hooks (OpenViking
+> context + plugin paths), e.g. plugin cache paths. The committed fixture copy
+> has only that prefix replaced (`/home/john/` → `<HOME>/`, 16 replacements,
+> verified `'/home/john' not in fixture` afterwards); event shapes/keys are
+> untouched. The raw capture is kept scratch-only at
+> `.scratch/claude-sample-raw.ndjson`. No API keys were printed (no `sk-`
+> material in either fixture; `apiKeySource` is `none` in the init event).
+> An isolated-config recapture (`CLAUDE_CONFIG_DIR` temp + empty settings)
+> exited 1 with `Not logged in · Please run /login` — the routed-model setup
+> lives in the default config, so the default-config capture is the valid one.
+
+## Spike F — tree-sitter WASM + gopls under Bun — PASS (ADOPT both)
+
+Scratch pkg `.scratch/spike-f/` (`package.json` pins `web-tree-sitter@0.27.2`;
+`vscode-jsonrpc@10.0.2` added for gopls). Grammar WASM built locally (never
+prebuilts): `tree-sitter-go v0.25.0` → `tree-sitter-go.wasm` (217,764 B);
+`tree-sitter-c v0.24.2` → `tree-sitter-c.wasm` (625,963 B), built with
+`bunx tree-sitter-cli@0.27.2 build --wasm` (auto-downloaded wasi-sdk-34 +
+binaryen-132; both builds exit 0).
+
+> **Package-name trap found:** the npm package `tree-sitter@0.27.2` does not
+> exist (`bunx tree-sitter@0.27.2` → `No version matching "0.27.2"`;
+> `npx tree-sitter@0.27.2` → `ETARGET`). The CLI 0.27.2 ships as
+> **`tree-sitter-cli@0.27.2`** (`bunx tree-sitter-cli@0.27.2 --version` →
+> `tree-sitter 0.27.2`). M5 must pin `tree-sitter-cli`, not `tree-sitter`.
+
+Parse results under Bun 1.4.4 (`.scratch/spike-f/parse.ts`, exit 0):
+
+```text
+runtime wasm exists: true .../web-tree-sitter.wasm
+Parser.init ms: 13
+GO sample.go: loadMs=4 parseMs=1 nodes=77 ERRORnodes=0 rootType=source_file hasError=false
+C pseudo.c (SUB41/undefined4): loadMs=2 parseMs=0 nodes=92 ERRORnodes=0 rootType=translation_unit hasError=false
+GO gt.go: loadMs=1 parseMs=0 nodes=78 ERRORnodes=0 rootType=source_file hasError=false
+SIM gt-vs-renamed: jaccard=1.0000 seqEq=1.0000 (len 78/78)
+SIM gt-vs-mutated: jaccard=0.7358 seqEq=0.5377 (len 78/106)
+SPIKE_F_PARSE_DONE
+```
+
+Samples (all hand-written in scratch; no magpie source copied):
+`sample.go` (Add/Clamp), `pseudo.c` (Ghidra-style `undefined4`/`SUB41`/
+`FUN_00401040`), `gt.go` (FNV-style hash), `gt-renamed.go` (renamed-only),
+`gt-mutated.go` (logic mutation).
+
+**Kill criteria outcomes:** Bun WASM works (no Node-sidecar fallback needed);
+pseudo-C ERROR rate is 0/92 nodes (tree-sitter-C handles Ghidra pseudo-C
+without restricting to signature lines). Similarity sanity passes:
+renamed-only ≫ mutated on both metrics (1.0000 vs 0.7358 Jaccard;
+1.0000 vs 0.5377 sequence equality).
+
+gopls smoke (`.scratch/spike-f/gopls-smoke.ts`, gopls v0.24.0 already
+installed — no `go install` needed; `vscode-jsonrpc` client):
+
+```text
+initialize ms: 41 (serverInfo gopls v0.24.0, GoVersion go1.27.2)
+hover@Helper-def ms: 1 -> "```go\nfunc Helper(x int) int\n``` ..."
+references@Helper-def ms: 1 -> 2 locations (def + call site)
+definition@call-site ms: 1 -> Helper definition location
+callHierarchy/prepareCallHierarchy@Caller ms: 1 -> Caller item (kind 12)
+GOPLS_SMOKE_DONE
+```
+
+Setup trap recorded: the smoke file must be the only package in its directory
+(three packages `demo`/`gt`/`smoke` sharing `.scratch/spike-f/` made gopls
+return nulls). Isolated under `smokepkg/smoke.go` with its own module, all
+four requests answer in ~1ms. Startup latency is ~40ms — acceptable.
+
+**Spike F verdict: ADOPT `web-tree-sitter@0.27.2` + self-built WASM grammars
+and `vscode-jsonrpc` → gopls.** No fallback decision needed before M5.
+
+---
+
+## BAKE-OFF VERDICT (D-b)
+
+**Winner: unstrip 2.2.0** (fallback: GoReSym v3.4.1).
+
+| | unstrip 2.2.0 | GoReSym v3.4.1 |
+| --- | --- | --- |
+| Linux functions | 83,978 (all named) | 67,571 (all named) |
+| Windows functions | 84,934 (all named) | 68,100 (all named) |
+| Own-module agreement | 37,567 / 37,691 ✓ matches GoReSym exactly | 37,567 / 37,691 ✓ |
+| Signatures | 30.6% / 31.1% inline Go-syntax | via 996,709 / 1,002,915 reconstructed types |
+| Cross-binary Jaccard | 0.9291 | 0.9411 |
+| Runtime | 0.9s / 1.2s, 14–15 MB output | 23.5s / 14.4s, ~600 MB JSON output |
+| License | Apache-2.0 | MIT (repo archived 2026-12-02 per spec) |
+
+Rationale: identical own-module coverage (the D22 card-seeding surface),
+100% named fraction on both binaries from both tools, superior stdlib
+enumeration (83,978 vs 67,571), inline signature recovery, and ~20× faster
+with ~40× smaller output. GoReSym's only edge is richer type reconstruction
+(996,709 types) and slightly higher cross-binary Jaccard (0.9411 vs 0.9291,
+both dominated by legitimately platform-specific symbols). Ship unstrip;
+keep GoReSym as the documented fallback. **Neither tool failed Go 1.26.8** —
+no owner decision is triggered by D-b. The separate D-a REA sizing failure
+above does trigger an owner decision before M3.
+
+---
+
+## M0 Summary
+
+| Spike | Verdict | Key evidence |
+| --- | --- | --- |
+| A — `bun:sqlite` | **PASS** | STRICT rejection, WAL, immediate transaction commit/rollback, UNIQUE conflict; `bun run .scratch/spike-a.ts` exit 0 |
+| B — worktree/Lefthook/stop-gate | **PASS** | Lefthook in linked worktree exit 0; stop-gate good payloads exit 0, bad payload exit 2 |
+| C — GHCR/REA MCP/tiny ELF | **PASS** | Digest `sha256:085fb81c08838789dbdd576576a6163e36f8d3bcef2e23671b6da82fab4a9cdb`; Ghidra 12.2 healthy; 274 tools captured; tiny ELF `open_binary`/`list_procedures`/complete `analyze_function` round-trip succeeded |
+| D-a — REA magpie sizing | **FAIL** | 330s default timeout; 4G heap OOM after 1178.5s; 8G heap still incomplete at 1800s. No REA dump/function count/`FUN_` fraction captured |
+| D-b — Go pre-pass bake-off | **PASS** | Go 1.26.8; winner **unstrip 2.2.0**; 83,978 Linux / 84,934 Windows functions, 100% named, own-module 37,567/37,691; GoReSym v3.4.1 fallback |
+| D-b `diec` | **NOT VERIFIED** | Not installed; GitHub releases endpoint returned HTTP 404 after 3 bounded attempts |
+| E — CLI NDJSON | **PASS** | OpenCode 3 events and Claude 11 events captured; Claude fixture's local-home prefix sanitized and documented |
+| F — tree-sitter/gopls | **PASS — ADOPT both** | Go/C WASM parse with 0 ERROR nodes; renamed-only similarity 1.0000 vs mutated 0.7358/0.5377; gopls hover/references/definition/callHierarchy ~1ms after 41ms initialize |
+
+Pinned container image:
+`ghcr.io/alexmi256/rea-agent-ghidra@sha256:085fb81c08838789dbdd576576a6163e36f8d3bcef2e23671b6da82fab4a9cdb`.
+
+Winning pre-pass tool: **unstrip 2.2.0**, Linux x86_64 tarball SHA-256
+`7b2ed269cac477fbee36a06b0332a211e8b4fafb038de77d4133f2643045d5fa`
+(binary SHA-256 `1514cd718774171ad906d32a77352472b1c847b28ee9005475458df7deced249`).
+Fallback: GoReSym v3.4.1.
+
+Spec §7 decision gate: **BLOCKER for M3 — owner decision required.** REA did not
+complete a whole-magpie import within the allocated timeout/heap attempts. M0 is
+otherwise complete; do not start M1/M3 without the orchestrator/owner deciding
+the REA sizing remedy or fallback path.
