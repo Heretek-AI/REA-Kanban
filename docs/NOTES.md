@@ -1538,3 +1538,195 @@ consumed comments (D10/D21) and the `.rea-context/` build is never in
 directly onto the M6 rule table (anchor failure ⇒ code). Depth assignment
 remains `seedInitialCards` (M4) — M5 tests drive it via the seeded cards
 rather than reimplementing.
+
+## M6 — Agents, gates & replay
+
+Spec: `implementation_prompt.md` §7 M6 + §4 D10/D15/D18/D23/D24 + §5.3.
+Branch `feat/initial-mvp` (base `e05ba98` M5). Not committed by this
+worker (orchestrator commits). M7 dispatch/retry NOT started.
+
+### Files
+
+| File | LOC | Role |
+| --- | --- | --- |
+| `src/agents/types.ts` | 109 | `AgentRunner` `{run(opts): AsyncIterable<AgentEvent>, abort()}`, normalized `AgentEvent` union, `RunOpts{prompt,cwd,timeoutMs?,env?}` |
+| `src/agents/shared.ts` | 410 | argv spawn (Bun, no shell), line-buffered NDJSON read, timeout SIGTERM→SIGKILL process-group, terminal-event guarantee, both normalizers (`normalizeOpencodeLine`/`normalizeClaudeLine`) |
+| `src/agents/opencode.ts` | 46 | argv `["opencode","run","--format","json",prompt]` (+ optional `--attach`); NEVER `--command` |
+| `src/agents/claude.ts` | 53 | argv `["claude","-p","--output-format","stream-json","--verbose","--permission-mode","acceptEdits",prompt]`; `--verbose` always present |
+| `src/agents/stub.ts` | 312 | `StubRunner(db)`: reads `.rea-context/task.json`, deterministic proposal via `registry.proposeSymbol`; Stage-2 stub file at `output_contract.target_file_path` |
+| `src/agents/hook-injector.ts` | 111 | `ensureWorktreeHooks`: writes `.claude/settings.local.json` only (fleet shape: PreToolUse Edit guard, PostToolUse format, Stop gate); NEVER touches `settings.json` |
+| `src/agents/replay.ts` | 149 | `recordRun` + `ReplayRunner`: `dataDir/replays/<sha>.ndjson`, same normalization; missing recording → `error(infra)`, never live fallthrough |
+| `src/gates/runner.ts` | 415 | `runQualityGate` (sequential argv checks) + `classifyFailure` (D23 table, pure) |
+| `tests/agents.test.ts` | 486 | 16 tests |
+| `tests/gates.test.ts` | 163 | 7 tests |
+
+### Event-shape derivation (fixtures ONLY, M0 Spike E)
+
+Both fixtures read line-by-line before any code was written.
+
+**OpenCode 2.5.0** (`tests/fixtures/opencode-sample.ndjson`, 3 lines):
+`step_start`{} ← `part.type:"step-start"` (id/messageID/sessionID/
+snapshot); `text:"ok"` ← `part.type:"text"`; `done{usage,cost}` ←
+`part.type:"step-finish"` with `tokens:{input:31862,output:10,
+reasoning:55,cache:{read:0,write:0}}`, `cost:0.00225309`,
+`reason:"stop"`. Normalized → `[step_start, text, done]`.
+
+**Claude Code 2.1.332** (`tests/fixtures/claude-sample.ndjson`, 11
+lines): 4×`system/hook_started` + 4×`system/hook_response` →
+**dropped** (0 events); 1×`system/init` → `system` (preserved);
+1×`assistant` (`message.content:[{type:"text",text:"ok"}]`) → `text`;
+1×`result` (`subtype:"success"`, `is_error:false`,
+`usage:{input_tokens:31131,output_tokens:23}`, `result:"ok"`) →
+`done{usage}` — the `result` text is NOT re-emitted (it duplicates the
+assistant text; fixture-pinned single-`text` assertion). Normalized →
+`[system, text, done]`.
+
+**tool_use/tool_result**: absent from both fixtures (plain-text
+turns). Variants exist in the union; the claude `tool_use`/
+`tool_result` content-block mapping is the documented stream-json
+shape, pinned by synthetic-line unit tests only (no live claim).
+OpenCode `part.type:"tool"` handled identically when seen; unknown
+lines → `system{raw}` (preserved, never guessed).
+
+### Failure-class rule table (D23, `classifyFailure`)
+
+Exported both as data (`FAILURE_CLASS_TABLE`, 11 kinds) and as the
+pure `classifyFailure(FailureInput)`. Every row unit-tested.
+
+| Kind | Class | Trigger |
+| --- | --- | --- |
+| `timeout` | infra | wall-clock budget exceeded (agent or gate cmd) |
+| `spawn_enoent` | infra | binary missing / spawn throws |
+| `transport` | infra | MCP/socket/refused/broken pipe |
+| `container` | infra | REA container hiccup |
+| `agent_crash` | infra | killed agent / non-zero agent exit w/o done |
+| `exit_nonzero` | code | gate/build command exit≠0 (gate rejection) |
+| `schema_validation` | code | Zod-schema failure |
+| `gate_rejection` | code | stop-gate/lefthook rejection |
+| `oracle_mismatch` | code | oracle MISMATCH verdict |
+| `anchor_unresolvable` | code | registry anchor failure |
+| `name_conflict` | code | registry name conflict |
+
+Automatic path (no explicit kind): spawnError/timedOut → infra;
+oracle/schema/zod/anchor text → code; timeout/transport text tokens
+→ infra; exit≠0 → code; unattributable → code (human triage beats
+burning infra retries). `GateResult.failureClass` = `'code'` if any
+failed check is code, else `'infra'` if any failed, else `null`.
+No retry logic here (M7 consumes it, D10).
+
+### Gate runner resolution notes
+
+- (a) no-staged-`.rea-context`: `git -C <wt> diff --cached
+  --name-only` argv; any `.rea-context/` staged path → code failure.
+- (b) stop-verify-gate: script resolved from the **REA-Kanban repo
+  root** (`src/gates/../../.claude/hooks/stop-verify-gate.sh`,
+  `defaultStopGateScript()`) because a card worktree is a linked
+  worktree of the TARGET repo and may lack fleet hooks. Invoked as
+  `["bash", script]` with `CLAUDE_PROJECT_DIR=<worktree>` env +
+  stdin `{"stop_hook_active":false}`. Missing script → recorded
+  infra failure (never silently passes).
+- (c) lefthook: only when `lefthook.yml` exists in the worktree;
+  `["lefthook","run","pre-commit"]` + `LEFTHOOK_STRICT=1`. Absent →
+  recorded skip (`ok:true`, note).
+- (d) `config.gateCommands` argv arrays sequentially. Go targets
+  pin `go vet`/`staticcheck` via config (D24) — this module never
+  installs tools and never hardcodes them; `golangci-lint` remains
+  prohibited without legal review.
+
+### StubRunner determinism
+
+Name = canonical-key tail sanitized to a C identifier
+(`github.com/x/y.Fn` → `y_Fn`); signature from first instance's
+decompiled-C head; one anchor per instance at the REAL
+`{binary_sha256,address}` from task.json (`disasm_offset:0`, falling
+back to first string xref when disassembly is empty) so the M5
+registry anchor-check accepts it. Fixed `now` +
+bundle-derived proposal id → two runs over the same bundle produce
+byte-identical stored rows and identical event sequences (idempotent
+short-circuit when the deterministic proposal is already pending).
+Registry rejection → `error(code)`; missing bundle → `error(infra)`.
+
+### Hook injector merge policy
+
+Absent → written (fleet wiring, worktree-relative
+`${CLAUDE_PROJECT_DIR}/.claude/hooks/…`). Byte-identical → no-op.
+Different content → left untouched (`preserved`) — human local
+overrides are never clobbered; M7 surfaces it in the run log.
+`.claude/settings.json` is never written (test plants a fleet file
+and asserts byte-identity).
+
+### Replay
+
+`recordRun(dataDir, sha, rawLines)` → `dataDir/replays/<sha>.ndjson`
+(verbatim raw lines; sha validated 64-hex — traversal rejected).
+`ReplayRunner` re-normalizes through the same per-CLI normalizers
+(CLI sniffed from the first parsed line's `part` presence):
+identical bundle ⇒ identical events, zero model calls. Missing
+recording ⇒ `error(infra)` — never falls through to a live CLI.
+
+### Verification (verbatim, HEAD `feat/initial-mvp` + M6 working tree)
+
+```text
+$ bun test tests/agents.test.ts tests/gates.test.ts
+ 23 pass
+ 0 fail
+ 135 expect() calls
+Ran 23 tests across 2 files. [5.52s]
+
+$ bun test tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts
+ 75 pass
+ 0 fail
+ 326 expect() calls
+Ran 75 tests across 5 files. [514.00ms]
+
+$ bun run typecheck   → exit 0 ($ bunx --bun tsc --noEmit, no output)
+$ bun run lint        → exit 0 (19 warnings, 1 info; 0 errors)
+```
+
+New-code lint: 4 warn-level cognitive-complexity findings (shared
+normalizers/runner, stub, gates runner) — same warn class as the 8
+pre-existing M4 + 6 M5 warnings; no suppressions added except three
+`biome-ignore noTemplateCurlyInString` on the fleet
+`${CLAUDE_PROJECT_DIR}` command strings (expanded by Claude Code,
+not JS — a string literal by design).
+
+Live smoke (manual-only per D20, NOT run in CI): one bounded run —
+`timeout 60 opencode run --format json "reply ok"` → exit 0, 3 lines
+(`step_start`/`text:"ok"`/`step_finish` with tokens) matching the
+fixture shape the normalizer is pinned to. Claude live smoke NOT
+RUN this milestone → NOT VERIFIED (argv shape pinned by unit test;
+fixture re-capture left to the gated manual smoke).
+
+### Deviations / decisions worth orchestrator review
+
+1. **`shared.ts` was added** beyond the dispatch's file list: the
+   two live runners share spawn/timeout/abort/plumbing; without it
+   that logic would be duplicated in `opencode.ts`/`claude.ts`.
+   Deliverable files are exactly as specified; `shared.ts` is the
+   seam. Flagging in case the orchestrator prefers it folded in.
+2. **Terminal-event synthesis**: a stream ending without
+   `done`/`error` synthesizes `error(infra)` from exit code +
+   stderr tail (bounded 20 lines). A `result is_error:true` claude
+   line also maps to `error(infra)`. This keeps M7's contract
+   total (every run ends in exactly one terminal event).
+3. **`exit_nonzero` → code** is the GATE-COMMAND exit (caller
+   distinguishes agent-process exits via `agent_crash`/`timeout`
+   → infra). Documented in `FAILURE_CLASS_TABLE`; the dispatch's
+   "killed agent ⇒ infra / gate exit≠0 ⇒ code" test pair pins both.
+4. **StubRunner idempotency guard**: the deterministic proposal id
+   would PK-collide on a second run over the same bundle;
+   `listPendingProposalsByCard` pre-check short-circuits to the
+   identical event sequence. Needed for the dispatch's
+   "two stub runs → identical proposal" acceptance.
+5. **Timeout/abort tests use zero real CLI**: `StubRunner({delayMs})`
+   + `abort()`. The live runners' timeout path shares
+   `runLiveProcess` and is exercised only via the manual smoke.
+   A `sleep`-argv fake would have tested Bun plumbing, not our
+   code — the delay-stub tests our abort contract directly.
+6. **Hook script availability**: the worktree-relative hook paths
+   assume the target repo carries its own fleet `.claude/hooks/`;
+   the M6 gate invokes the REA-Kanban-repo copy directly (see Gate
+   runner notes). Documented in `hook-injector.ts` header.
+7. **Claude `init` line**: preserved as `system` (session/tool
+   context) rather than dropped with the hook lines — replay
+   fidelity for the M10 golden suite. Hook lines dropped.
