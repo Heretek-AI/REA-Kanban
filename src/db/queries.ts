@@ -558,3 +558,199 @@ export function upsertObligation(reaDb: ReaDb, obligation: NewObligation): void 
 export function getObligationsByCard(reaDb: ReaDb, cardId: string): ObligationRow[] {
   return cacheFor(reaDb).getObligationsByCard.all(cardId) as ObligationRow[];
 }
+
+// ---------------------------------------------------------------------------
+// Scheduler block (M4, append-only)
+//
+// Prepared statements + helpers for `src/scheduler/state-machine.ts`: the
+// per-card state machine, initial seeding, per-card unlock recompute, stale
+// cascade, and the concurrency guard. Added in M4 without touching any M2
+// statement above; all values remain bound parameters.
+// ---------------------------------------------------------------------------
+
+/** One logical function's graph row (identity + stored Tarjan metadata). */
+export interface SchedulerLogicalRow {
+  id: string;
+  canonical_key: string;
+  origin: string;
+  scc_id: number;
+  topo_wave: number;
+  is_cycle: number;
+}
+
+/** One member instance joined with its per-instance flags. */
+export interface SchedulerInstanceRow {
+  logical_function_id: string;
+  binary_id: string;
+  address: string;
+  is_external: number;
+  is_thunk: number;
+}
+
+/** One stored per-binary call edge. */
+export interface SchedulerEdgeRow {
+  binary_id: string;
+  caller_address: string;
+  callee_address: string;
+}
+
+/** One card's identity + state (unlock/recompute/transition working row). */
+export interface SchedulerCardRow {
+  id: string;
+  project_id: string;
+  logical_function_id: string;
+  stage: number;
+  status: string;
+  infra_retry_count: number;
+}
+
+interface SchedulerCache {
+  listLogicals: ReturnType<ReaDb["db"]["prepare"]>;
+  listInstances: ReturnType<ReaDb["db"]["prepare"]>;
+  listCallEdges: ReturnType<ReaDb["db"]["prepare"]>;
+  listApprovedLogicalIds: ReturnType<ReaDb["db"]["prepare"]>;
+  listCards: ReturnType<ReaDb["db"]["prepare"]>;
+  updateLogicalWave: ReturnType<ReaDb["db"]["prepare"]>;
+  updateCardStatus: ReturnType<ReaDb["db"]["prepare"]>;
+  updateCardStatusResetInfra: ReturnType<ReaDb["db"]["prepare"]>;
+  updateCardStatusWithNote: ReturnType<ReaDb["db"]["prepare"]>;
+  countInProgress: ReturnType<ReaDb["db"]["prepare"]>;
+}
+
+const schedulerByDb = new WeakMap<ReaDb, SchedulerCache>();
+
+function schedulerCacheFor(reaDb: ReaDb): SchedulerCache {
+  const existing = schedulerByDb.get(reaDb);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const db = reaDb.db;
+  const cache: SchedulerCache = {
+    listLogicals: db.prepare(
+      "SELECT id, canonical_key, origin, scc_id, topo_wave, is_cycle FROM logical_functions WHERE project_id = ? ORDER BY canonical_key",
+    ),
+    listInstances: db.prepare(
+      `SELECT lm.logical_function_id AS logical_function_id, fi.binary_id AS binary_id,
+              fi.address AS address, fi.is_external AS is_external, fi.is_thunk AS is_thunk
+       FROM logical_members lm
+       JOIN function_instances fi
+         ON fi.binary_id = lm.binary_id AND fi.address = lm.address
+       WHERE lm.project_id = ? ORDER BY lm.logical_function_id, fi.binary_id, fi.address`,
+    ),
+    listCallEdges: db.prepare(
+      "SELECT binary_id, caller_address, callee_address FROM call_edges ORDER BY binary_id, caller_address, callee_address",
+    ),
+    listApprovedLogicalIds: db.prepare(
+      `SELECT DISTINCT logical_function_id FROM symbols
+       WHERE project_id = ? AND source = 'prepass' AND confidence >= 1.0`,
+    ),
+    listCards: db.prepare(
+      "SELECT id, project_id, logical_function_id, stage, status, infra_retry_count FROM cards WHERE project_id = ? ORDER BY logical_function_id, stage",
+    ),
+    updateLogicalWave: db.prepare(
+      "UPDATE logical_functions SET scc_id = ?, topo_wave = ?, is_cycle = ? WHERE id = ?",
+    ),
+    updateCardStatus: db.prepare("UPDATE cards SET status = ?, updated_at = ? WHERE id = ?"),
+    updateCardStatusResetInfra: db.prepare(
+      "UPDATE cards SET status = ?, infra_retry_count = 0, updated_at = ? WHERE id = ?",
+    ),
+    updateCardStatusWithNote: db.prepare(
+      "UPDATE cards SET status = ?, reviewer_note = ?, updated_at = ? WHERE id = ?",
+    ),
+    countInProgress: db.prepare(
+      "SELECT COUNT(*) AS n FROM cards WHERE project_id = ? AND status = 'in_progress'",
+    ),
+  };
+  schedulerByDb.set(reaDb, cache);
+  return cache;
+}
+
+/** All logical functions of a project (canonical-key order). */
+export function listLogicalsByProject(reaDb: ReaDb, projectId: string): SchedulerLogicalRow[] {
+  return schedulerCacheFor(reaDb).listLogicals.all(projectId) as SchedulerLogicalRow[];
+}
+
+/**
+ * All member instances of a project with external/thunk flags, ordered by
+ * logical, binary, address. The scheduler derives the per-binary node set
+ * (internal vs excluded) and member→logical maps from this one scan.
+ */
+export function listInstancesByProject(reaDb: ReaDb, projectId: string): SchedulerInstanceRow[] {
+  return schedulerCacheFor(reaDb).listInstances.all(projectId) as SchedulerInstanceRow[];
+}
+
+/** All stored call edges (every binary), ordered by binary/caller/callee. */
+export function listAllCallEdges(reaDb: ReaDb): SchedulerEdgeRow[] {
+  return schedulerCacheFor(reaDb).listCallEdges.all() as SchedulerEdgeRow[];
+}
+
+/**
+ * Logical ids counted as approved by the D22 auto-resolve rule:
+ * `symbols(source='prepass', confidence >= 1.0)` (per spec dispatch
+ * "auto-resolved/prepass symbols count approved").
+ */
+export function listPrepassApprovedLogicalIds(reaDb: ReaDb, projectId: string): string[] {
+  const rows = schedulerCacheFor(reaDb).listApprovedLogicalIds.all(projectId) as Array<{
+    logical_function_id: string;
+  }>;
+  return rows.map((r) => r.logical_function_id);
+}
+
+/** All cards of a project (logical, stage order) with their state. */
+export function listCardsByProject(reaDb: ReaDb, projectId: string): SchedulerCardRow[] {
+  return schedulerCacheFor(reaDb).listCards.all(projectId) as SchedulerCardRow[];
+}
+
+/** Persist computed Tarjan metadata on one logical (scc/wave/is_cycle). */
+export function updateLogicalWaveMetadata(
+  reaDb: ReaDb,
+  logicalId: string,
+  sccId: number,
+  topoWave: number,
+  isCycle: number,
+): void {
+  schedulerCacheFor(reaDb).updateLogicalWave.run(sccId, topoWave, isCycle, logicalId);
+}
+
+/** Set one card's status + `updated_at` (runs the caller's transition check first). */
+export function updateCardStatus(
+  reaDb: ReaDb,
+  cardId: string,
+  status: string,
+  updatedAt: string,
+): void {
+  schedulerCacheFor(reaDb).updateCardStatus.run(status, updatedAt, cardId);
+}
+
+/**
+ * Set one card's status + `updated_at` and clear `infra_retry_count`
+ * (the §6.2 `parked→ready` human-reset rule).
+ */
+export function updateCardStatusResetInfra(
+  reaDb: ReaDb,
+  cardId: string,
+  status: string,
+  updatedAt: string,
+): void {
+  schedulerCacheFor(reaDb).updateCardStatusResetInfra.run(status, updatedAt, cardId);
+}
+
+/**
+ * Set one card's status + `reviewer_note` + `updated_at` (the §6.2
+ * `in_review→ready` reject path; note required by `transitionCard`).
+ */
+export function updateCardStatusWithNote(
+  reaDb: ReaDb,
+  cardId: string,
+  status: string,
+  reviewerNote: string,
+  updatedAt: string,
+): void {
+  schedulerCacheFor(reaDb).updateCardStatusWithNote.run(status, reviewerNote, updatedAt, cardId);
+}
+
+/** Count `in_progress` cards of a project (the D10 concurrency guard input). */
+export function countCardsInProgress(reaDb: ReaDb, projectId: string): number {
+  const row = schedulerCacheFor(reaDb).countInProgress.get(projectId) as { n: number };
+  return row.n;
+}

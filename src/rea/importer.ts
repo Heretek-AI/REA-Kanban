@@ -8,11 +8,11 @@ import {
   getLogicalByKey,
   insertBinary,
   insertCallEdge,
-  insertCard,
   insertFunctionInstance,
   insertLogicalFunction,
   insertSymbol,
 } from "../db/queries";
+import { seedInitialCards } from "../scheduler/state-machine";
 import { ensureContainer, ReaMcpClient } from "./client";
 import {
   type FunctionOrigin,
@@ -45,8 +45,10 @@ import {
  * AUTO-RESOLVE (D22): stdlib/runtime/vendor logicals with a recovered
  * signature get `symbols(source='prepass', confidence=1.0)` rows and NO
  * cards. Cards for remaining (`own`) logicals are seeded through the
- * {@link seedCards} seam — M4 owns the caller-aware implementation
- * (leaves ready, rest blocked, SCC unit-unlock) behind the same export.
+ * {@link seedCards} seam, which delegates to the M4 scheduler
+ * (`scheduler/state-machine.ts: seedInitialCards`): Tarjan wave
+ * metadata, per-card unlock readiness (D8), SCC unit-unlock (D9), and
+ * `report_depth` assignment (D2).
  *
  * Idempotent: every write is an upsert on its schema UNIQUE/PK, so a
  * re-import of identical inputs yields identical row counts.
@@ -337,128 +339,19 @@ export function needsCards(logical: { origin: FunctionOrigin; signature: string 
 
 /**
  * Seed stage cards for every `own` logical (D6: both stages seeded at
- * import; Stage 2 additionally gated on its Stage 1 approval, D9).
- *
- * TODO(M4): the scheduler owns the caller-aware implementation — leaves
- * (no unresolved callees) start `ready`, the rest `blocked`, with SCC
- * unit-unlock and Tarjan wave metadata. M4 reimplements THIS function
- * (same export, same signature); importer call sites do not change.
- * The M3 placeholder below is the deterministic minimum: Stage 1 of
- * every own logical starts `ready` ONLY when the logical has no
- * unresolved callees in the stored graph, else `blocked`; Stage 2 is
- * always `blocked` (D9: waits for Stage 1 approval). Auto-resolved
- * logicals (D22) never seed — M4's `seedInitialCards` contract.
+ * import; Stage 2 additionally gated on its Stage 1 approval, D9) —
+ * DONE(M4): the scheduler owns the caller-aware implementation behind
+ * this seam (`scheduler/state-machine.ts: seedInitialCards`): Tarjan
+ * SCC/wave metadata persisted on `logical_functions`, Stage 1 `ready`
+ * iff every outside-SCC callee is prepass-approved (D22 auto-resolved
+ * callees count approved), SCC peers unlocking as a unit (D9), and
+ * `report_depth` assignment (D2). Auto-resolved logicals (D22) never
+ * seed. Call sites here are unchanged since M3.
  *
  * Returns the number of logicals carded (2 cards each).
  */
 export function seedCards(reaDb: ReaDb, projectId: string, config: ReaConfig): number {
-  const rows = reaDb.db
-    .query(
-      "SELECT id, canonical_key, origin FROM logical_functions WHERE project_id = ? ORDER BY canonical_key",
-    )
-    .all(projectId) as Array<{ id: string; canonical_key: string; origin: string }>;
-  const now = new Date().toISOString();
-  const ownIds = rows.filter((r) => r.origin === "own").map((r) => r.id);
-  const resolvedIds = new Set<string>(
-    (
-      reaDb.db
-        .query(
-          "SELECT logical_function_id AS id FROM symbols WHERE project_id = ? AND source = 'prepass'",
-        )
-        .all(projectId) as Array<{ id: string }>
-    ).map((r) => r.id),
-  );
-  // Leaf = no unresolved callee (a logical callee outside its SCC that is
-  // not yet auto-resolved). One pass over members+edges in memory —
-  // O(instances + edges), not a join per logical (magpie: 38k own logicals).
-  const leaves = computeLeafLogicals(reaDb, ownIds, resolvedIds);
-  const existing = new Set<string>(
-    (
-      reaDb.db
-        .query("SELECT logical_function_id AS id, stage FROM cards WHERE project_id = ?")
-        .all(projectId) as Array<{ id: string; stage: number }>
-    ).map((r) => `${r.id}:s${r.stage}`),
-  );
-  let carded = 0;
-  for (const id of ownIds) {
-    const stage1Status = leaves.has(id) ? "ready" : "blocked";
-    insertCardIfAbsent(reaDb, existing, {
-      id: cardIdFor(id, 1),
-      project_id: projectId,
-      logical_function_id: id,
-      stage: 1,
-      status: stage1Status,
-      retry_limit: config.retryLimit,
-      updated_at: now,
-    });
-    insertCardIfAbsent(reaDb, existing, {
-      id: cardIdFor(id, 2),
-      project_id: projectId,
-      logical_function_id: id,
-      stage: 2,
-      status: "blocked", // D9: Stage 2 also requires Stage 1 approved.
-      retry_limit: config.retryLimit,
-      updated_at: now,
-    });
-    carded += 1;
-  }
-  return carded;
-}
-
-/**
- * Logical ids with no unresolved callee. A callee is unresolved when it is
- * not auto-resolved (no prepass symbol) and not the caller itself (self
- * recursion never blocks). Reads members+edges once; SCC unit-unlock is
- * M4's refinement of this placeholder (same export, same signature).
- */
-function computeLeafLogicals(
-  reaDb: ReaDb,
-  ownIds: string[],
-  resolvedIds: Set<string>,
-): Set<string> {
-  const ownMember = reaDb.db
-    .query(
-      "SELECT lm.logical_function_id AS lid, lm.binary_id || '|' || lm.address AS key FROM logical_members lm WHERE lm.project_id = ?",
-    )
-    .all() as Array<{ lid: string; key: string }>;
-  const logicalByMember = new Map<string, string>();
-  for (const m of ownMember) {
-    logicalByMember.set(m.key, m.lid);
-  }
-  const edges = reaDb.db
-    .query("SELECT binary_id, caller_address, callee_address FROM call_edges")
-    .all() as Array<{ binary_id: string; caller_address: string; callee_address: string }>;
-  const blocked = new Set<string>();
-  for (const e of edges) {
-    const caller = logicalByMember.get(`${e.binary_id}|${e.caller_address}`);
-    const callee = logicalByMember.get(`${e.binary_id}|${e.callee_address}`);
-    if (caller === undefined || callee === undefined || caller === callee) {
-      continue;
-    }
-    if (!resolvedIds.has(callee)) {
-      blocked.add(caller);
-    }
-  }
-  return new Set(ownIds.filter((id) => !blocked.has(id)));
-}
-
-/**
- * Insert a card iff absent (idempotent re-import). `insertCard` is a plain
- * INSERT (schema UNIQUE on project+logical+stage), so re-imports must
- * check the preloaded set first — the M2 helper set has no card upsert,
- * and this seam is the single place that owns that policy.
- */
-function insertCardIfAbsent(
-  reaDb: ReaDb,
-  existing: Set<string>,
-  card: Parameters<typeof insertCard>[1],
-): void {
-  const key = `${card.logical_function_id}:s${card.stage}`;
-  if (existing.has(key)) {
-    return;
-  }
-  existing.add(key);
-  insertCard(reaDb, card);
+  return seedInitialCards(reaDb, projectId, config).logicals;
 }
 
 // ---------------------------------------------------------------------------

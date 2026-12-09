@@ -59,6 +59,12 @@ export const reaConfigSchema = z.object({
   maxConcurrency: z.number().int().positive().default(4),
   retryLimit: z.number().int().nonnegative().default(5),
   /**
+   * D2 report-depth knob: a logical with fan-in (distinct internal caller
+   * logicals) ≥ this threshold gets `report_depth='deep'` at seed time
+   * (SCC members are always deep). Default 5 per spec §7 M4/M5.
+   */
+  reportDepthFanInThreshold: z.number().int().nonnegative().default(5),
+  /**
    * Hard ceiling note (D10): infra retries stop at retryLimit and the card
    * parks — there is no unbounded retry loop. Kept as a documented config
    * invariant rather than a separate field; see retryLimit above.

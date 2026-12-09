@@ -1166,3 +1166,175 @@ helpers sufficed; member/edge/card idempotency lives in the importer seam
 helpers). M4 note: reimplement `seedCards` (same export/signature) with
 Tarjan metadata + SCC unit-unlock + Stage-1→Stage-2 gating; the M3
 placeholder's all-`ready` Stage 1s will become caller-aware.
+
+---
+
+## M4 — Scheduler
+
+Branch `feat/initial-mvp` (HEAD `6a38fd6` at dispatch). Deliverables left
+uncommitted in the working tree for the orchestrator to commit. No M5 work
+started; the importer's `seedCards` seam (same export, same signature) now
+delegates to the real M4 implementation — importer call sites unchanged;
+no dependencies added; `package.json` untouched; no fleet files edited;
+no machine-local paths in tracked code.
+
+### Files created
+
+- `src/scheduler/graph.ts` — Tarjan SCC + bottom-up waves
+  (`computeBottomUpWaves(functions, edges)`, spec §5.2/§7 M4, D8):
+  internal nodes only (external/thunk excluded BEFORE edges), sorted
+  deterministic output, `WaveInfo {sccId, wave, isCycle, sccMembers}`,
+  pure. The traversal is ITERATIVE (explicit frames) rather than the
+  recursive carries-over form — identical SCC partition/ids/waves, but
+  a 38k-logical magpie chain cannot overflow the call stack. Outputs
+  verified byte-exact against Gemini's fixture (see verbatim below):
+  `0x00401000` scc0/w0; `0x00401010` scc1/w0 (external-only caller);
+  `0x00401020`/`0x00401030` w1; `0x00401040`/`0x00401050` both scc4/w1
+  `isCycle` members `["0x00401040","0x00401050"]`; `0x00401060`
+  scc5/w2. Node keys are `toLowerCase()`-normalized exactly as the
+  verified implementation does, so the scheduler maps logical ids
+  through synthetic `n:<i>` keys (never raw case-sensitive ids).
+- `src/scheduler/state-machine.ts` — the per-card state machine:
+  - `LEGAL_TRANSITIONS` map per §6.2 (blocked→ready, ready→in_progress,
+    in_progress→gate_failed/ready/parked/in_review, gate_failed→
+    in_progress, in_review→approved/ready, approved→stale, stale→ready,
+    parked→ready) and `transitionCard(db, cardId, to, opts?)` throwing
+    `Error("Illegal card transition: <from> -> <to>")`; `parked→ready`
+    clears `infra_retry_count` (§6.2); `in_review→ready` requires a
+    reviewer note (D14) and persists it.
+  - `seedInitialCards(db, projectId, config)` — own logicals only
+    (D6/D22): persists Tarjan metadata; Stage 1 `ready` iff every
+    outside-SCC callee of the whole SCC is prepass-approved (D9
+    unit-unlock evaluated at seed too — a peer with only in-SCC callees
+    still waits); Stage 2 always `blocked` (D9); `report_depth='deep'`
+    for SCC members or fan-in ≥ threshold (D2), else `'full'`.
+    Idempotent (existing cards untouched). Returns `{logicals,
+    stage1Ready, stage1Blocked, stage2Blocked}`.
+  - `recomputeUnblockedCards(db, projectId)` — per-card unlock (D8):
+    blocked→ready when all outside-SCC callees are approved same-stage
+    (D22 prepass counts approved); SCC members unlock as a unit over
+    the union of outside-SCC callees (D9); Stage 2 also requires own
+    Stage 1 `approved` (D9). Idempotent (second run returns 0).
+  - `markCallersStale(db, projectId, calleeLogicalId)` — approved
+    callers → `stale` (D13, logical edges incl. SCC peers); returns the
+    number staled; idempotent.
+  - `countInProgress` / `canStart(db, projectId, maxConcurrency)`
+    concurrency guard (D10; throws on non-positive-integer max).
+  - All writes inside `immediateTransaction` (@M2 `BEGIN IMMEDIATE`
+    wrapper); when the importer already holds a transaction the work
+    joins it via `db.inTransaction` instead of nesting (verified Bun
+    1.4.4 getter at bun-types/sqlite.d.ts:286).
+- `src/db/queries.ts` — APPEND-ONLY scheduler block (M2 statements
+  untouched): `listLogicalsByProject`, `listInstancesByProject`,
+  `listAllCallEdges`, `listPrepassApprovedLogicalIds` (the single D22
+  "counts approved" definition: `source='prepass' AND confidence>=1.0`),
+  `listCardsByProject`, `updateLogicalWaveMetadata`,
+  `updateCardStatus` / `…ResetInfra` / `…WithNote`,
+  `countCardsInProgress` (+ scheduler row types). Documented at the
+  block header; all values bound parameters.
+- `src/config.ts` — DEVIATION (config field added): the threshold field
+  did not exist. Added `reportDepthFanInThreshold: z.number().int()
+  .nonnegative().default(5)` (D2/M4 default 5). `loadConfig` default
+  asserted in the suite.
+- `src/rea/importer.ts` — seam WIRING (minimal diff): `seedCards(db,
+  projectId, config)` (same export/signature, returns logical count)
+  now delegates to `state-machine.seedInitialCards(...).logicals`;
+  the M3 placeholder (`computeLeafLogicals` + `insertCardIfAbsent`)
+  and the unused `insertCard` import are deleted; header doc + the
+  TODO(M4) are updated to DONE(M4). The importer's own
+  `immediateTransaction(() => seedCards(...))` wrap is preserved
+  (joining semantics above). `ImportReport.cardsSeeded` meaning
+  unchanged (logicals carded, 2 cards each).
+- `tests/scheduler.test.ts` — 17 tests, fully offline/deterministic
+  (temp DBs via M2 helpers): Gemini fixture exact + determinism +
+  thunk exclusion; seeding (own both stages, stdlib prepass zero
+  cards, Tarjan metadata persisted); auto-resolved callee counts
+  approved (own fn calling only stdlib-prepass is `ready` at seed);
+  depth `deep` for SCC member + fan-in ≥5 / `full` otherwise; per-card
+  unlock before whole-wave approval (approve one leaf → direct caller
+  `ready` while sibling-wave peer stays `blocked`); SCC unit-unlock
+  (members `ready` together only after outside callees approved);
+  Stage1→Stage2 gating; stale cascade (approved caller → `stale`,
+  non-approved untouched); illegal-transition exact messages
+  (blocked→approved, blocked→in_progress, approved→in_progress,
+  blocked→gate_failed, unknown card); reject-note requirement +
+  infra requeue + gate_failed manual re-run; `parked→ready` clears
+  `infra_retry_count`; full `LEGAL_TRANSITIONS` map; concurrency
+  guard; config default.
+
+### Deviations / decisions worth orchestrator review
+
+1. **Config threshold field ADDED** (`reportDepthFanInThreshold`,
+   default 5) — did not exist in `src/config.ts`; per dispatch
+   instruction. Existing 4-field config consumers unaffected
+   (Zod default). Re-review if M5 prefers the threshold per-project
+   rather than app-level.
+2. **Graph traversal is iterative, not the Gemini recursive form** —
+   output-identical (fixture-verified below); rationale: stack safety
+   at magpie scale (38k logicals, deep chains). The pure function
+   lowercases node keys (Gemini behavior), so logical-id mapping uses
+   synthetic `n:<i>` keys; per-browser instance edges are INCLUDED at
+   the instance level when deriving logical pairs (cross-binary
+   merged logicals keep their per-binary edges for unlock math;
+   fan-in counts DISTINCT logical callers).
+3. **`seedInitialCards` evaluates the SCC union at seed time** (not
+   per-member own callees) — a first pass seeded a pure-cycle peer
+   `ready` while its outside callee was unresolved; fixed + regression-
+   covered (SCC unit-unlock test). This was a real defect, not a test
+   artifact: D9 unit-unlock must hold from the first seeding.
+4. **Prepass-approval definition is uniform**: `source='prepass' AND
+   confidence >= 1.0` with BOTH usages (seed + recompute) via
+   `listPrepassApprovedLogicalIds` — one definition only, so seed and
+   unlock can never disagree. (The M3 placeholder used source-only;
+   all D22 rows are confidence 1.0 by construction, so behavior for
+   existing data is identical.)
+5. **Two test-side miscounts found during the run were corrected in
+   the tests, not the code** (promotions include the approved leaf's
+   own Stage-2 per D9; fan-in fixture has 7 logicals) — the code
+   behavior is the spec behavior in both cases.
+6. **Biome complexity warnings (8)** on the Tarjan/loadGraph bodies
+   (warn-level, same class as the pre-existing codebase warnings;
+   `bun run lint` exits 0). Two error-level findings WERE fixed
+   (unused `insertCard` import post-delegation; `forEach` callback
+   return). No suppressions added.
+
+### Acceptance gates (verbatim)
+
+```text
+$ bun test tests/scheduler.test.ts tests/db.test.ts tests/rea.test.ts
+ 46 pass
+ 0 fail
+ 195 expect() calls
+Ran 46 tests across 3 files. [105.00ms]
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+(TYPECHECK_EXIT:0)
+
+$ bun run lint
+$ bunx --bun @biomejs/biome check .
+Checked 21 files in 29ms. No fixes applied.
+Found 8 warnings.   (warn-level cognitive-complexity on Tarjan/loadGraph; 0 errors)
+Found 1 info.   (fleet biome.jsonc DEPRECATED notice — untouched)
+LINT_EXIT:0
+```
+
+Gemini fixture spot-check (verbatim, `computeBottomUpWaves` direct):
+
+```text
+0x00401000 {"sccId":0,"wave":0,"isCycle":false,"sccMembers":["0x00401000"]}
+0x00401010 {"sccId":1,"wave":0,"isCycle":false,"sccMembers":["0x00401010"]}
+0x00401020 {"sccId":2,"wave":1,"isCycle":false,"sccMembers":["0x00401020"]}
+0x00401030 {"sccId":3,"wave":1,"isCycle":false,"sccMembers":["0x00401030"]}
+0x00401040 {"sccId":4,"wave":1,"isCycle":true,"sccMembers":["0x00401040","0x00401050"]}
+0x00401050 {"sccId":4,"wave":1,"isCycle":true,"sccMembers":["0x00401040","0x00401050"]}
+0x00401060 {"sccId":5,"wave":2,"isCycle":false,"sccMembers":["0x00401060"]}
+keys: 7
+```
+
+M5 note: depth assignment lives in `seedInitialCards` (config
+threshold); M5's depth-assignment-on-fixture-gate should reuse it
+rather than reimplementing. `transitionCard` is the ONLY legal
+transition path — M5/M7 must go through it (status writes elsewhere
+would bypass the §6.2 map); `markCallersStale`/`recomputeUnblockedCards`
+already route through it internally via the same map.
