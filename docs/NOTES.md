@@ -552,3 +552,183 @@ Spec §7 decision gate: **BLOCKER for M3 — owner decision required.** REA did 
 complete a whole-magpie import within the allocated timeout/heap attempts. M0 is
 otherwise complete; do not start M1/M3 without the orchestrator/owner deciding
 the REA sizing remedy or fallback path.
+
+---
+
+## M1 — scaffold
+
+Branch `feat/initial-mvp` (HEAD `ab538e1` at dispatch). Fleet files ported
+verbatim from sibling `../github/templates/` (bun-biome profile,
+`fleet-manifest.json` `schema_version: 2`); headers preserved.
+
+### Ported files (verbatim)
+
+| Source (`../github/templates/`) | Destination |
+| --- | --- |
+| `lefthook/bun-biome.yml` | `lefthook.yml` |
+| `configs/biome.jsonc` | `biome.jsonc` |
+| `configs/typos.toml` | `typos.toml` |
+| `configs/rumdl.toml` | `rumdl.toml` |
+| `claude/settings/bun-biome.json` | `.claude/settings.json` |
+| `claude/hooks/post-edit-format.sh` | `.claude/hooks/post-edit-format.sh` (+x) |
+| `claude/hooks/pre-bash-guard.sh` | `.claude/hooks/pre-bash-guard.sh` (+x) |
+| `claude/hooks/pre-edit-guard.sh` | `.claude/hooks/pre-edit-guard.sh` (+x) |
+| `claude/hooks/stop-verify-gate.sh` | `.claude/hooks/stop-verify-gate.sh` (+x) |
+| `workflows/code-quality.yml` | `.github/workflows/code-quality.yml` |
+| `workflows/coverage.yml` | `.github/workflows/coverage.yml` |
+| `workflows/dead-code-and-deps.yml` | `.github/workflows/dead-code-and-deps.yml` |
+| `workflows/docs-lint.yml` | `.github/workflows/docs-lint.yml` |
+| `workflows/hygiene.yml` | `.github/workflows/hygiene.yml` |
+| `workflows/ocr.yml` | `.github/workflows/ocr.yml` |
+| `workflows/osv-scanner.yml` | `.github/workflows/osv-scanner.yml` |
+| `workflows/release-sbom.yml` | `.github/workflows/release-sbom.yml` |
+| `workflows/sast-semgrep.yml` | `.github/workflows/sast-semgrep.yml` |
+| `workflows/scorecard.yml` | `.github/workflows/scorecard.yml` |
+| `workflows/secfoo-audit.yml` | `.github/workflows/secfoo-audit.yml` |
+| `workflows/secrets.yml` | `.github/workflows/secrets.yml` |
+| `workflows/security-scan.yml` | `.github/workflows/security-scan.yml` |
+| `workflows/triage.yml` | `.github/workflows/triage.yml` |
+| `configs/.editorconfig` | `.editorconfig` |
+
+Fleet-sync marker counts (grep -c `fleet-sync`): `lefthook.yml` 1,
+`.claude/settings.json` 1, `.editorconfig` 1, `pre-edit-guard.sh` 3,
+other hooks 1 each. `biome.jsonc` carries no marker (fleet template has
+none; copied verbatim regardless). `diff` of `lefthook.yml` against the
+source template: identical.
+
+**Deviation — `.editorconfig` source:** sibling root `../github/.editorconfig`
+does not exist (`ls: cannot access`). The fleet source is
+`../github/templates/configs/.editorconfig` (standardized EditorConfig,
+2-space LF); ported verbatim from there. No hand-rolled fallback needed.
+
+### Root artifacts (spec §6.1 verbatim)
+
+- `package.json` — exact JSON from implementation_prompt.md §6.1 (name
+  `@heretek-ai/rea-kanban`, zod 3.24.2, biome 2.5.15, @types/bun 1.2.5,
+  typescript 5.8.2; scripts dev/dev:web/build:web/typecheck/lint/lint:fix/
+  test/test:e2e).
+- `tsconfig.json` — Gemini draft §6 verbatim (strict,
+  `noUncheckedIndexedAccess`, `noImplicitOverride`, `types: ["bun-types"]`,
+  include `src/**/*.ts` + `tests/**/*.ts`) — copied from
+  `.scratch/implementation_prompt_google_original.md` §Verbatim tsconfig.json
+  since the locked spec §6.1 references it without inlining.
+- `lefthook-local.yml` — Gemini draft §6 verbatim (pre-push job
+  `rea-kanban-typecheck` running `bun run typecheck` only).
+
+### `src/config.ts` (Zod loader)
+
+Exports `loadConfig(): ReaConfig`, `ReaConfig` type, `reaConfigSchema`,
+`defaultDataDir()`, `REA_IMAGE_DEFAULT`, `PREPASS_PINS`. Reads
+`rea-kanban.json` if present (cwd by default), else defaults; validates
+with zod; throws on malformed JSON/schema violations.
+
+Fields: `reaImage` (digest-pinned default
+`ghcr.io/alexmi256/rea-agent-ghidra@sha256:085fb81c…`, mutable tags
+rejected by schema refine), `reaEngine` (`docker`|`podman`, default
+`docker`), `containerName` (`rea-agent-ghidra`), `defaultAgent`
+(`opencode`|`claude`, default `opencode`), `maxConcurrency` (4),
+`retryLimit` (5; hard ceiling = infra retries stop here and the card
+parks, D10), `serverPort` (4173), `dataDir` (resolution:
+`REA_KANBAN_DATA_DIR` env > config file > XDG default
+`$XDG_DATA_HOME/rea-kanban` or `~/.local/share/rea-kanban`), `prepassTool`
+(`unstrip` default / `goresym` fallback, with pinned version+sha256
+constants from M0: unstrip 2.2.0 tarball
+`7b2ed269…`/binary `1514cd71…`; GoReSym v3.4.1 zip `a5571248…`/binary
+`821cb44d…`), `treeSitterEnabled` (bool, `true` — Spike F ADOPT),
+`gateCommands` (`string[][]` argv arrays, never shell strings —
+plain-string entries rejected by schema).
+
+Smoke (live): defaults resolve correctly; `REA_KANBAN_DATA_DIR` override
+honoured; mutable-tag image rejected; argv gate `[["go","vet","./..."]]`
+parses; string gate `"echo hi"` rejected. Dependency: zod only.
+
+### Local override (not staged)
+
+- `.claude/settings.local.json` — `{}` (fleet template expects the
+  override slot; empty). Git-ignored via appended `.gitignore` line;
+  verified `git check-ignore -v` → `.gitignore:2:.claude/settings.local.json`.
+  No other `.gitignore` lines touched.
+
+**Deviation — `review/` ignore (owner decision, orchestrator):** spec §7 M1
+requires `.gitignore` to include `.rea-context/` and `review/`, but the
+M1 dispatch restricts `.gitignore` edits to the `settings.local.json`
+line. Interim: `review/` and `.opencode/` appended to machine-local
+`.git/info/exclude` (not committed) so Biome/lefthook stay clean;
+orchestrator should promote both (plus `.rea-context/`) into `.gitignore`
+at commit time. `node_modules/` and `bun.lock` are also untracked from
+`bun install` (standard; orchestrator stages `bun.lock` per repo policy).
+
+### Acceptance gates (verbatim)
+
+`bun install` → exit 0 (`+ zod@3.24.2`, `@biomejs/biome@2.5.15`,
+`@types/bun@1.2.5`, `typescript@5.8.2`; 9 packages).
+
+`lefthook install` → exit 0 (`sync hooks: ✔️(pre-push, pre-commit)`).
+
+```text
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+exit:0
+
+$ bunx --bun @biomejs/biome check src/config.ts package.json tsconfig.json lefthook.yml biome.jsonc typos.toml rumdl.toml .claude/settings.json .github/workflows/ .editorconfig
+Checked 5 files in 8ms. No fixes applied.   (1 info: biome.jsonc DEPRECATED notice, fleet template verbatim)
+exit:0
+
+$ bun run lint
+$ bunx --bun @biomejs/biome check .
+Checked 6 files in 43ms. No fixes applied.
+Found 1 error. Found 1 info.
+  tests/fixtures/rea-tools-list.json format × Formatter would have printed…
+exit:1
+```
+
+**BLOCKER (owner decision) — `bun run lint` exits 1 on a single M0
+deliverable:** `tests/fixtures/rea-tools-list.json` (REA `tools/list`
+catalog captured in M0, Spike C) is formatted with expanded arrays
+(`"required": [ "procedure" ]` over multiple lines); Biome's formatter
+would collapse single-element arrays onto one line. Nothing created in
+M1 is flagged (scoped check above exits 0). Fix options for the
+orchestrator: (a) reformat the fixture with
+`bunx @biomejs/biome format --write tests/fixtures/rea-tools-list.json`
+(semantically identical JSON, byte-different — invalidates nothing; the
+fixture's content, not its whitespace, is the M0 evidence), or
+(b) exclude `tests/fixtures/*.json` in Biome config (fleet file — never
+edit; would need a template change upstream). Recommendation: (a).
+Until then the M1 lint acceptance is **NOT VERIFIED (blocked by M0
+fixture)**, while typecheck and lefthook pass cleanly:
+
+```text
+$ LEFTHOOK_STRICT=0 lefthook run pre-commit
+│  no-local-paths (skip) no files for inspection
+│  biome-check (skip) no files for inspection
+│  workflow-audit (skip) no files for inspection
+│  typos (skip) no files for inspection
+│  gitleaks (skip) no matching staged files
+│  shellcheck (skip) no files for inspection
+│  agent-config-agnix (skip) no files for inspection
+│  markdown-rumdl (skip) no files for inspection
+summary: (done in 0.00 seconds)
+exit:0
+```
+
+(Note: pre-commit had no staged files — the orchestrator stages; the
+hook set itself ran and exited 0 with `LEFTHOOK_STRICT=0`.)
+
+### `git status --porcelain` (pre-append snapshot)
+
+```text
+ M .gitignore
+?? .claude/
+?? .editorconfig
+?? .github/
+?? biome.jsonc
+?? bun.lock
+?? lefthook-local.yml
+?? lefthook.yml
+?? node_modules/
+?? package.json
+?? rumdl.toml
+?? src/
+?? tsconfig.json
+?? typos.toml
+```

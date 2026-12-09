@@ -1,1 +1,7 @@
 .scratch/
+.claude/settings.local.json
+
+# Reference trees + runtime scratch (never tracked)
+review/
+.rea-context/
+node_modules/

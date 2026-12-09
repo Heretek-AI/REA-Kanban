@@ -1,0 +1,24 @@
+{
+  "name": "@heretek-ai/rea-kanban",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run --watch src/cli.ts serve",
+    "dev:web": "cd web && bunx --bun vite",
+    "build:web": "cd web && bunx --bun vite build",
+    "typecheck": "bunx --bun tsc --noEmit",
+    "lint": "bunx --bun @biomejs/biome check .",
+    "lint:fix": "bunx --bun @biomejs/biome check --write .",
+    "test": "bun test",
+    "test:e2e": "bun test tests/e2e.test.ts"
+  },
+  "dependencies": {
+    "zod": "3.24.2"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.15",
+    "@types/bun": "1.2.5",
+    "typescript": "5.8.2"
+  }
+}

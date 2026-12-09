@@ -1,0 +1,30 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/coverage.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Coverage
+
+concurrency:
+  group: coverage-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  coverage:
+    uses: Heretek-AI/.github/.github/workflows/coverage.yml@0000000000000000000000000000000000000000 # main
+    with:
+      stack: auto
+      blocking: false
+      upload_codecov: true
+      upload_qlty: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      QLTY_COVERAGE_TOKEN: ${{ secrets.QLTY_COVERAGE_TOKEN }}

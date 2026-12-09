@@ -1,0 +1,32 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/secfoo-audit.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Secfoo Security Audit
+
+concurrency:
+  group: secfoo-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  secfoo:
+    uses: Heretek-AI/.github/.github/workflows/secfoo-audit.yml@0000000000000000000000000000000000000000 # main
+    with:
+      skills: sast,secret-scanning
+      depth: quick
+      max_cost: "2.00"
+      upload_sarif: true
+      blocking: false
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_TOKEN }}

@@ -1,0 +1,5 @@
+# Repo-specific extensions on top of fleet-managed lefthook.yml
+pre-push:
+  jobs:
+    - name: rea-kanban-typecheck
+      run: bun run typecheck

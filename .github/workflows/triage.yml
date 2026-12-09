@@ -1,0 +1,215 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/triage.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Triage
+
+# Fleet caller template for the reusable agent triage workflow in
+# Heretek-AI/.github/.github/workflows/triage.yml.
+#
+# Every event trigger lives in this file; the reusable workflow only declares
+# `on: workflow_call`. Copy it to .github/workflows/triage.yml in the target
+# repository. The 40-hex `uses:` pins below are placeholders: set every
+# `uses:` pin to the full commit SHA that introduces
+# `.github/workflows/triage.yml` and scripts/triage
+# (scripts/sync-fleet.sh rewrites the pin of any
+# `Heretek-AI/.github/.github/workflows/*.yml@<40-hex>` reference
+# automatically, keeping each matching `tooling_ref:` in sync). The reusable
+# workflow checks the tooling out at `inputs.tooling_ref`, so pass the same
+# SHA there: the `uses:` pin selects the YAML and `tooling_ref:` selects the
+# scripts, and the two must match so the workflow never runs against
+# scripts/triage from a different revision.
+#
+# `bot_login` defaults to `github-actions[bot]`, which is the author of any
+# marker comment written with the workflow token. Override it only if the apply
+# job is later changed to write with a GitHub App token.
+#
+# Routes:
+#   issues            -> mode issue  (issue number; opened, edited, reopened)
+#   pull_request_target -> mode pr   (base-only checkout; never PR code)
+#   workflow_run      -> mode ci     (failed or cancelled run)
+#   issue_comment     -> mode pr/issue for a `/triage` slash command
+#   schedule          -> mode sweep  (daily, oldest-first backlog)
+#
+# Fork pull requests: the reusable workflow's review job runs
+# anthropics/claude-code-action with its default `allow_fork_prs: false`. Its
+# read-only `pull-requests: read` scope satisfies the action's pre-checkout
+# fork-origin API check, including `/triage` on a PR issue_comment; for a
+# `pull_request_target` opened from a fork the action then declines to run.
+# The `pr` check is therefore red but performs no triage for fork PRs; it is
+# meaningful only for same-repository PRs, whose action token belongs to the
+# base repository. This is deliberate, not a missing configuration.
+#
+# Burst bound: `issues` deliberately includes `edited` and `reopened` as well as
+# `opened` so that a reporter can supply a reproduction on an issue triage
+# labelled `needs repro` and get it re-triaged, and so a reopened issue is
+# re-examined. An edit (or reopening) lets a reporter supply a reproduction
+# without maintainer involvement; the `/triage` slash command is the other
+# re-triage path, and it requires a maintainer. The daily sweep ships no issue
+# bodies or comments, so it cannot see such an edit. Fan-out is bounded by the
+# workflow-wide `concurrency` group below rather
+# than by narrowing the event list: it allows one running plus at most one
+# queued triage run for the repository, so a burst of triggers cannot fan out
+# into N concurrent 20-minute agent runs; the newest pending run replaces an
+# older pending one because cancel-in-progress is false.
+#
+# The reusable workflow collects evidence, asks the LLM for schema-shaped
+# verdicts, and applies only validated label/comment/tracker writes. Automated
+# `chore/sync-org-standards` branches and pull requests are skipped at every job.
+#
+# LLM_API_KEY must be an Anthropic-compatible endpoint key (see the reusable
+# workflow header) and must be scoped to public repositories.
+
+on: # zizmor: ignore[dangerous-triggers] pull_request_target and workflow_run are required routing triggers; the reusable workflow never checks out PR code and the review job holds only read-only contents/pull-requests scopes.
+  issues:
+    types: [opened, edited, reopened]
+
+  # Base-branch context only: the reusable workflow never checks out the pull
+  # request head, so fork code is never executed. PR review stays in ocr.yml.
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+  # Any listed workflow finishing in failure or cancellation is triaged. GitHub
+  # cannot filter workflow_run by "all workflows", so list the workflows this
+  # repository runs and add repo-local CI names. The Triage workflow itself is
+  # excluded by name to avoid a feedback loop.
+  workflow_run:
+    workflows:
+      - CI
+      - Code Quality
+      - Hygiene
+      - OpenCodeReview
+      - Semgrep SAST
+      - Security Scan
+      - Secfoo Security Audit
+    types: [completed]
+
+  issue_comment:
+    types: [created]
+
+  schedule:
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+# One running plus at most one queued triage run for the whole repository, with
+# cancel-in-progress false: a burst of triggers (for example many new issues at
+# once) queues a single newest run instead of fanning out into N concurrent
+# metered agent runs. The reusable workflow keeps its own per-subject group;
+# that only serialises within this bound.
+concurrency:
+  group: triage-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  issue:
+    name: Triage issue
+    if: github.event_name == 'issues'
+    permissions:
+      contents: read # repository context
+      issues: write # labels, marker comment, tracker issues
+      pull-requests: write # labels and marker comment
+      actions: read # workflow run evidence
+    uses: Heretek-AI/.github/.github/workflows/triage.yml@6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # main
+    with:
+      tooling_ref: 6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # must match the uses: pin above
+      mode: issue
+      run_id: ${{ format('{0}', github.event.issue.number) }}
+      max_items: 25
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+
+  pr:
+    name: Triage pull request
+    if: >-
+      github.event_name == 'pull_request_target'
+      && github.event.pull_request.head.ref != 'chore/sync-org-standards'
+    permissions:
+      contents: read # repository context
+      issues: write # labels, marker comment, tracker issues
+      pull-requests: write # labels and marker comment
+      actions: read # workflow run evidence
+    uses: Heretek-AI/.github/.github/workflows/triage.yml@6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # main
+    with:
+      tooling_ref: 6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # must match the uses: pin above
+      mode: pr
+      run_id: ${{ format('{0}', github.event.pull_request.number) }}
+      max_items: 25
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+
+  ci:
+    name: Triage CI failure
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.name != 'Triage'
+      && (
+        github.event.workflow_run.conclusion == 'failure'
+        || github.event.workflow_run.conclusion == 'cancelled'
+      )
+      && github.event.workflow_run.head_branch != 'chore/sync-org-standards'
+    permissions:
+      contents: read # repository context
+      issues: write # labels, marker comment, tracker issues
+      pull-requests: write # labels and marker comment
+      actions: read # workflow run evidence
+    uses: Heretek-AI/.github/.github/workflows/triage.yml@6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # main
+    with:
+      tooling_ref: 6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # must match the uses: pin above
+      mode: ci
+      run_id: ${{ format('{0}', github.event.workflow_run.id) }}
+      max_items: 25
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+
+  command:
+    name: Triage slash command
+    # The `chore(org-sync)` title convention is only an early filter for
+    # `/triage` comments. issue_comment payloads carry no top-level pull_request,
+    # so the reusable workflow performs the authoritative guard: it derives the
+    # PR head ref through the GitHub API and skips chore/sync-org-standards even
+    # when a pull request has a different title.
+    if: >-
+      github.event_name == 'issue_comment'
+      && (
+        github.event.issue.pull_request == null
+        || !startsWith(github.event.issue.title, 'chore(org-sync)')
+      )
+      && github.event.comment.user.type != 'Bot'
+      && (
+        github.event.comment.author_association == 'MEMBER'
+        || github.event.comment.author_association == 'OWNER'
+        || github.event.comment.author_association == 'COLLABORATOR'
+      )
+      && startsWith(github.event.comment.body, '/triage')
+    permissions:
+      contents: read # repository context
+      issues: write # labels, marker comment, tracker issues
+      pull-requests: write # labels and marker comment
+      actions: read # workflow run evidence
+    uses: Heretek-AI/.github/.github/workflows/triage.yml@6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # main
+    with:
+      tooling_ref: 6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # must match the uses: pin above
+      mode: ${{ github.event.issue.pull_request != null && 'pr' || 'issue' }}
+      run_id: ${{ format('{0}', github.event.issue.number) }}
+      max_items: 25
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+
+  sweep:
+    name: Daily triage sweep
+    if: github.event_name == 'schedule'
+    permissions:
+      contents: read # repository context
+      issues: write # labels, marker comment, tracker issues
+      pull-requests: write # labels and marker comment
+      actions: read # workflow run evidence
+    uses: Heretek-AI/.github/.github/workflows/triage.yml@6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # main
+    with:
+      tooling_ref: 6b6b43c43031aa155dbbd8ce8b1e69acc7154a6b # must match the uses: pin above
+      mode: sweep
+      max_items: 25
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
