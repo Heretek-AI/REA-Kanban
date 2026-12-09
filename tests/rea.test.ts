@@ -410,7 +410,9 @@ describe("client argv construction (no shell strings)", () => {
   });
 
   test("logical ids are deterministic", () => {
-    expect(logicalIdFor("fmt.Sprintf")).toBe("lf:fmt.Sprintf");
+    // M10 fix: ids are path-safe slugs (the raw-key form broke
+    // worktreePathFor for every slashed Go symbol — see importer).
+    expect(logicalIdFor("fmt.Sprintf")).toBe("lf:fmt-sprintf-45ab4b9d");
     expect(getProject(reaDb, "p1")?.name).toBe("fixture");
   });
 });

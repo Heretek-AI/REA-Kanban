@@ -35,7 +35,16 @@ export function claudeArgv(opts: RunOpts, permissionMode = "acceptEdits"): strin
 
 export class ClaudeRunner implements AgentRunner {
   readonly name = "claude" as const;
-  private readonly ctl: ProcCtl = { proc: null, aborted: false, timedOut: false };
+  private readonly ctl: ProcCtl = { proc: null, aborted: false, timedOut: false, rawLines: [] };
+
+  /**
+   * Raw NDJSON lines from the most recent run (M10 replay seam
+   * closure). Dispatch persists this via `recordRun` keyed by bundle
+   * sha; `ReplayRunner` replays the identical bytes.
+   */
+  get lastRawLines(): string[] {
+    return this.ctl.rawLines;
+  }
   private readonly opts: ClaudeRunnerOptions;
 
   constructor(options: ClaudeRunnerOptions = {}) {

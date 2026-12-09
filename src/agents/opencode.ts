@@ -28,7 +28,16 @@ export function opencodeArgv(opts: RunOpts, attach?: string): string[] {
 
 export class OpencodeRunner implements AgentRunner {
   readonly name = "opencode" as const;
-  private readonly ctl: ProcCtl = { proc: null, aborted: false, timedOut: false };
+  private readonly ctl: ProcCtl = { proc: null, aborted: false, timedOut: false, rawLines: [] };
+
+  /**
+   * Raw NDJSON lines from the most recent run (M10 replay seam
+   * closure). Dispatch persists this via `recordRun` keyed by bundle
+   * sha; `ReplayRunner` replays the identical bytes.
+   */
+  get lastRawLines(): string[] {
+    return this.ctl.rawLines;
+  }
   private readonly opts: OpencodeRunnerOptions;
 
   constructor(options: OpencodeRunnerOptions = {}) {

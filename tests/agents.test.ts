@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudeArgv } from "../src/agents/claude";
+import { ClaudeRunner, claudeArgv } from "../src/agents/claude";
 import { ensureWorktreeHooks, fleetHookSettingsText } from "../src/agents/hook-injector";
-import { opencodeArgv } from "../src/agents/opencode";
+import { OpencodeRunner, opencodeArgv } from "../src/agents/opencode";
 import { ReplayRunner, recordRun, replayPathFor } from "../src/agents/replay";
 import { normalizeClaudeLine, normalizeOpencodeLine } from "../src/agents/shared";
 import { StubRunner, stubAnchorsFromInstances, stubNameFromCanonicalKey } from "../src/agents/stub";
@@ -483,4 +483,42 @@ describe("ReplayRunner + recordRun", () => {
     expect(() => replayPathFor(tmp, "../escape")).toThrow();
     expect(() => replayPathFor(tmp, "xyz")).toThrow();
   });
+
+  test("M10 replay seam: lastRawLines captured by stock adapters → recordRun fires → replay round-trip identical", async () => {
+    // M7 verifier debt closed in M10: the adapters expose
+    // `lastRawLines` (accumulated by runLiveProcess) so dispatch's
+    // maybeRecordTranscript persists real bytes. Driven here with
+    // injected `buildArgv` pointing at `cat` over the M0 captured
+    // fixtures — the real subprocess/normalization path, zero model
+    // calls (D20: no real CLIs in CI).
+    const { cardId, worktreePath } = seedBoard(1);
+    const config = loadConfig(worktreePath);
+    const bundle = assembleBundle(reaDb, cardId, worktreePath, config);
+    const dataDir = join(tmp, "seam-data");
+    const opencodeFixture = join(import.meta.dir, "fixtures", "opencode-sample.ndjson");
+    const claudeFixture = join(import.meta.dir, "fixtures", "claude-sample.ndjson");
+
+    // OpenCode adapter over the captured fixture bytes.
+    const opencode = new OpencodeRunner({
+      buildArgv: () => ["cat", opencodeFixture],
+    });
+    const liveEvents = await collect(opencode, { prompt: "ignored", cwd: worktreePath });
+    expect(opencode.lastRawLines).toEqual(fixtureLines("opencode-sample.ndjson"));
+    const path = recordRun(dataDir, bundle.bundleSha256, opencode.lastRawLines);
+    expect(existsSync(path)).toBe(true);
+    const replay = new ReplayRunner({ dataDir });
+    const replayed = await collect(replay, { prompt: "ignored", cwd: worktreePath });
+    expect(replayed).toEqual(liveEvents);
+
+    // Claude adapter same path (different normalizer, sniffed on replay).
+    const claude = new ClaudeRunner({
+      buildArgv: () => ["cat", claudeFixture],
+    });
+    const claudeEvents = await collect(claude, { prompt: "ignored", cwd: worktreePath });
+    expect(claude.lastRawLines).toEqual(fixtureLines("claude-sample.ndjson"));
+    // A second run resets the accumulator (no cross-run leakage).
+    await collect(claude, { prompt: "ignored", cwd: worktreePath });
+    expect(claude.lastRawLines).toEqual(fixtureLines("claude-sample.ndjson"));
+    expect(claudeEvents.map((e) => e.type)).toEqual(["system", "text", "done"]);
+  }, 30_000);
 });

@@ -1,0 +1,3 @@
+{"type":"part","part":{"type":"text","text":"stub: proposing hash_HashString for example.com/golden/hash.HashString from 1 instance(s)"}}
+{"type":"part","part":{"type":"text","text":"stub: proposal prop:stub:lf-golden:s1:hash_HashString:7add4ddac8985707 pending (computed confidence 1)"}}
+{"type":"part","part":{"type":"step-finish","reason":"stop","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}}

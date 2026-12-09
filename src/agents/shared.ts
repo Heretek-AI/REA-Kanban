@@ -235,6 +235,15 @@ export interface ProcCtl {
   proc: { kill(signal?: number | string): void; pid: number; exited: Promise<number> } | null;
   aborted: boolean;
   timedOut: boolean;
+  /**
+   * Raw NDJSON lines exactly as the CLI emitted them — one push per
+   * line, in stream order (M10 replay seam closure, M7 debt). The
+   * adapters expose this array as `lastRawLines`; dispatch's
+   * `maybeRecordTranscript` persists it via `recordRun` keyed by
+   * bundle sha, so `ReplayRunner` replays real bytes. Reset at run
+   * start (`runLiveProcess` clears it).
+   */
+  rawLines: string[];
 }
 
 export async function* runLiveProcess(
@@ -274,6 +283,7 @@ export async function* runLiveProcess(
   ctl.proc = proc as unknown as ProcCtl["proc"];
   ctl.aborted = false;
   ctl.timedOut = false;
+  ctl.rawLines.length = 0;
 
   const stderrChunks: string[] = [];
   const stderrDrain = (async (): Promise<void> => {
@@ -321,6 +331,7 @@ export async function* runLiveProcess(
           } catch {
             line = { text: trimmed };
           }
+          ctl.rawLines.push(trimmed);
           for (const ev of normalize(line)) {
             if (ev.type === "done" || ev.type === "error") sawTerminal = true;
             yield ev;
@@ -339,6 +350,7 @@ export async function* runLiveProcess(
       } catch {
         line = { text: tail };
       }
+      ctl.rawLines.push(tail);
       for (const ev of normalize(line)) {
         if (ev.type === "done" || ev.type === "error") sawTerminal = true;
         yield ev;

@@ -90,10 +90,11 @@ import { type CardStatus, canStart, transitionCard } from "../scheduler/state-ma
  * `<dataDir>/logs/<card>/<attempt>.ndjson` (path stored on the
  * attempt row; its tail feeds the next bundle). Raw-line replay
  * recording goes through M6 `recordRun` when the runner exposes
- * raw lines (`lastRawLines` seam); the stock live adapters do not
- * expose raw lines through the `AgentRunner` contract, so for
- * them recording is skipped rather than faked with synthesized
- * lines that `ReplayRunner` would mis-normalize (see NOTES M7).
+ * raw lines (`lastRawLines` seam). M10 closes the M7 debt: the
+ * stock live adapters now expose `lastRawLines` (accumulated by
+ * `runLiveProcess`), so recording fires for them too; runners
+ * without the seam stay a deliberate no-op (synthesized lines
+ * would corrupt replay fidelity).
  *
  * Hard backstop: at most {@link RUN_CARD_MAX_ATTEMPTS} attempts per
  * invocation regardless of `retry_limit` misconfiguration; hitting
@@ -377,9 +378,9 @@ function resolveRunner(deps: DispatcherDeps, opts: RunCardOptions): AgentRunner 
 
 /**
  * Record raw transcript lines via M6 `recordRun` when the runner
- * exposes them (`lastRawLines` seam). Stock adapters do not expose
- * raw lines, so this is a deliberate no-op for them — synthesized
- * lines would corrupt replay fidelity (see module header).
+ * exposes them (`lastRawLines` seam — both stock live adapters do
+ * since M10). Runners without the seam are a deliberate no-op:
+ * synthesized lines would corrupt replay fidelity (see header).
  */
 function maybeRecordTranscript(runner: AgentRunner, dataDir: string, bundleSha256: string): void {
   const candidate = (runner as { lastRawLines?: unknown }).lastRawLines;

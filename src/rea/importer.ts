@@ -12,6 +12,7 @@ import {
   insertLogicalFunction,
   insertSymbol,
 } from "../db/queries";
+import { slugifySymbol } from "../git/worktree";
 import { seedInitialCards } from "../scheduler/state-machine";
 import { ensureContainer, ReaMcpClient } from "./client";
 import {
@@ -64,9 +65,24 @@ export function toHexAddress(value: number): string {
   return `0x${value.toString(16)}`;
 }
 
-/** Deterministic logical id from its canonical key (stable across re-imports). */
+/**
+ * Deterministic logical id from its canonical key (stable across
+ * re-imports). M10 fix: the id is now `lf:<slug>-<shorthash>` where
+ * `<slug>` is the D7 path-safe slug (same routine branches use), NOT
+ * the raw canonical key. The old `lf:<key>` form embedded `/` for
+ * every slashed Go symbol, which made every importer-seeded card id
+ * an illegal single path segment for `worktreePathFor` (§8.5) — a
+ * latent bug the M3/M7 suites missed because they never composed
+ * importer ids with dispatch. The slug alone is NOT collision-free:
+ * distinct keys collapse onto one slug (e.g. `a/b.C` and `a-b.C`
+ * both slug to `a-b-c`), and `slugifySymbol` only hash-suffixes
+ * over-length results. F1 fix: append an 8-hex sha256 of the ORIGINAL
+ * key unconditionally, so distinct keys can never share an id
+ * (D22 never-guess-merge).
+ */
 export function logicalIdFor(canonicalKey: string): string {
-  return `lf:${canonicalKey}`;
+  const suffix = createHash("sha256").update(canonicalKey).digest("hex").slice(0, 8);
+  return `lf:${slugifySymbol(canonicalKey)}-${suffix}`;
 }
 
 /** Deterministic card id (project + logical + stage). */
