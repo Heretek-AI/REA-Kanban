@@ -889,3 +889,108 @@ Notes:
 - Deviations: none from the M2 contract. `getLogicalWithMembers` is an
   added helper beyond the listed set (member-count proof query for the
   cross-binary merge test); `closeDatabase` is symmetry sugar.
+
+## Spike D-a2 — REA budget escalation (gates M3)
+
+Owner decision 2026-12-09: ONE bounded escalation attempt on the whole-magpie
+REA import before M3, after Spike D-a failed 3x (330s default deadline
+`provider_timeout` at 331.9s; `GHIDRA_HEADLESS_MAXMEM=4G` OOME at 1178.5s; 8G
+heap incomplete at 1800s). Driver `.scratch/spike-d-rea-a2.py` (argv
+`docker exec -i -e ... rea-agent-ghidra rea mcp`, MCP client timeout 3600s).
+Target parsed only, never executed: `.scratch/fixtures/magpie-v0.1.6047/magpie-linux-amd64`
+(109.0M, sha256 `f9e50e654c5d57ae32a796c7f01a026c24c8cd1bbf71b65f944cbf4a25d063af`).
+
+Host RAM (checked before launch): `free -h` → `Mem: 62Gi total, 43Gi available`
+(18Gi used, 33Gi buff/cache, swap 8.0Gi with 6.8Gi used). Host RAM >= 32G, so
+the 16G heap fits with headroom alongside buff/cache.
+
+Exact launch env used (all flags documented in REA 7.0.0; none invented):
+
+- `GHIDRA_HEADLESS_MAXMEM=16G`
+- `REA_GHIDRA_STARTUP_TIMEOUT_MS=3600000`
+- `REA_GHIDRA_CHECKPOINT_DIR=/work-rw/rea-checkpoints`
+- `REA_MCP_MAX_RESPONSE_BYTES=268435456` (256 MiB stdio receive budget; default
+  is 10 MiB — the delivered `list_procedures` summary is only 9.5 KiB because
+  rows are retained Evidence, but the parent bundle is ~2.16 GB:
+  `maximum_representation_bytes: 2163640188` in `binary_session`)
+
+Analyzer toggles: NONE applied. REA docs (`review/rea/docs/getting-started/installation.md`
+lines 1833-1837, 1616-1622) state checkpoint mode "excludes analysis overrides"
+and is "not admitted with" language/analyzer overrides or seeds. `REA_GHIDRA_DISABLED_ANALYZERS`
+is a real documented env (`installation.md:1998-2027`, comma-separated exact
+Ghidra analyzer names), but combining it with `REA_GHIDRA_CHECKPOINT_DIR` is
+refused by REA, so enabling the checkpoint (restart protection) took priority
+over disabling analyzers. The result `analyzer_preset` confirms the default
+profile ran untouched: `"analyzer_preset": "ghidra-default"`. Exact analyzer
+display names were nevertheless verified from the container's Ghidra 12.2
+classes for the record (e.g. `Golang Symbols`, `Golang Strings`,
+`Aggressive Instruction Finder`, `Embedded Media`, `Constant Propagation Analyzer`,
+`String Analyzer`/`ASCII Strings`, `Non-Returning Functions - Discovered`) —
+not used, because checkpoint mode excludes the override.
+
+Checkpoint/reuse: `REA_GHIDRA_CHECKPOINT_DIR=/work-rw/rea-checkpoints` (bind
+mounted `:z` per the M0 SELinux lesson; the container's `/work-rw` mount was
+already `z`). First analysis published `program-dfcbc9e4-bfa3-41a5-b3d1-cfb520e4a597.gzf`
+(789.4M) under bucket `b594a348ebb11aaee2da1637c2f92f2ede6e9c34afec5cf6754a6fda4f687744`,
+kind `initial-analysis`. `binary_session` confirms checkpoint mode:
+`"Ghidra Program checkpoint mode is enabled (REA_GHIDRA_CHECKPOINT_DIR). Opening
+the same target/profile automatically restores saved analysis..."`.
+
+Verbatim driver log (`.scratch/rea-da2.log`):
+
+```text
+[inspect_analysis_settings] elapsed=1.3s len=4231 timeout=False
+[open_binary] elapsed=0.2s len=562 timeout=False
+[binary_session] elapsed=0.6s len=77697 timeout=False
+[list_procedures] elapsed=1484.3s len=9766 timeout=False
+[binary_overview] elapsed=3.1s len=19780 timeout=False
+[list_strings] elapsed=6.8s len=9971 timeout=False
+{"level":30,...,"tool":"list_procedures","durationMs":1483829.64,"status":"ok","msg":"MCP tool execution completed"}
+{"level":30,...,"tool":"binary_overview","durationMs":3081.78,"status":"ok",...}
+{"level":30,...,"tool":"list_strings","durationMs":5596.2,"status":"ok",...}
+{"level":30,...,"tool":"close_binary","durationMs":1513.31,"status":"ok",...}
+exit: 0
+SPIKE_D_A2_DRIVER_DONE
+```
+
+Outcome — COMPLETED (no timeout, no OOME). Measured numbers:
+
+- Whole-import `list_procedures` wall time: **1484.3s** (server `durationMs`
+  1483829.64), inside the 3600s startup deadline and the 3600s client timeout.
+- Delivered `list_procedures` response: **9766 bytes** (summary projection;
+  complete rows retained as Evidence, parent `ev_94b35d89868266616d76fd327e1e4e2b34067667375fd52d63835f6e4502b0bd`).
+- `binary_overview`: `procedure_count: 84719`, `string_count: 152395`,
+  `segment_count: 44`, `image_base: 0x400000`.
+- `list_procedures` coverage: `examined: 84719, total: 84719, exhausted: true`;
+  `list_strings` coverage: `examined: 152395, total: 152395, exhausted: true`.
+- FUN_ fraction (follow-up `.scratch/spike-d-rea-a2c.py`, rows paged via
+  `inspect_analysis_view` view `native-inventory` on the retained parent;
+  name field is `record.value`): **19 FUN_ of 84719 = 0.0002** (0.02%);
+  84700 procedures carry real (Go-runtime-resolved) names. Sample row:
+  `{"source_index": 0, "record": {"address": "EXTERNAL:0x1", "value": "<EXTERNAL>::webkit_settings_set_hardware_acceleration_policy", ...}}`.
+- Checkpoint restore (same attempt, follow-up `.scratch/spike-d-rea-a2b.py` /
+  `a2c.py`): reopen + `list_procedures` from the published `.gzf` took
+  **19.6s** first restore, 18.8s / 20.8s / 22.3s / 23.6s on repeats — vs
+  1484.3s cold. No re-analysis.
+- Peak container memory during import: ~15.4GiB observed at the heavy phase
+  (JVM ~5.5GiB RSS early, rising; CPU 100-146%). No OOME at 16G heap.
+
+Inner Ghidra log milestones (same as attempt 3, now completed): `Go RTTI
+callsite fixup info (total/updated/skipped): 65636/64269/102`, `Go strings
+found: 43937`, then auto-analysis finished and the socket opened.
+
+Evidence files: `.scratch/rea-da2.log`, `.scratch/rea-da2-stderr.log`,
+`.scratch/rea-da2-list.ndjson`, `.scratch/rea-da2-overview.ndjson`,
+`.scratch/rea-da2-strings.ndjson`, `.scratch/rea-da2-session.ndjson`,
+`.scratch/rea-da2-inspect-settings.ndjson`, `.scratch/spike-d-rea-a2.py`,
+`.scratch/spike-d-rea-a2b.py`, `.scratch/spike-d-rea-a2c.py`,
+`.scratch/rea-da2b.log`, `.scratch/rea-da2c3.log`, `.scratch/rea-da2c5.log`,
+checkpoint at `.scratch/rea-work/rea-checkpoints/b594a348.../program-*.gzf` (789.4M).
+
+### VERDICT: ESCALATION PASSED
+
+M3 may proceed with these budgets written into config: `GHIDRA_HEADLESS_MAXMEM=16G`,
+`REA_GHIDRA_STARTUP_TIMEOUT_MS=3600000`, MCP client timeout 3600s,
+`REA_GHIDRA_CHECKPOINT_DIR` enabled (cold 1484.3s once, ~20s warm restores),
+`REA_MCP_MAX_RESPONSE_BYTES=268435456`. No analyzer overrides (checkpoint
+mode excludes them; the default analyzer preset completed unaided).
