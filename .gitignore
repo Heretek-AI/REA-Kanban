@@ -5,3 +5,6 @@
 review/
 .rea-context/
 node_modules/
+
+# web build output (M8)
+web/dist/

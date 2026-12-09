@@ -1884,3 +1884,143 @@ added. Acceptance `bun run lint → 0 (warn OK)` holds (0 errors).
   `exit_code=NULL` follows from the `AgentRunner` contract.
 - No live CLI ran in tests (D20); live agent execution remains
   the manually-gated smoke (M10).
+
+---
+
+## M8 — Server & board shell
+
+Branch `feat/initial-mvp` (HEAD `9bed7ed` at dispatch, M7 committed).
+Deliverables left uncommitted for the orchestrator. M9 not started
+(drawer tabs / inline diff comments / obligation panel stay M9).
+
+### Files created
+
+- `src/server/routes.ts` — REST API (`handleApiRequest`): bound-param
+  prepared statements, per-module WeakMap cache. Endpoints:
+  `GET /api/projects`, `POST /api/projects/import` (sync inline M3
+  `importProject`, 201; documented below), `GET /api/projects/:id/board`
+  (8 statuses, instances, wave/scc/depth/confidence from `symbols`),
+  `GET /api/projects/:id/graph` (`?limit=` default 2000, `truncated`
+  flag), `GET /api/cards/:id` (detail: card + per-instance
+  decompiled/disasm/strings + diff/proposals/gate/attempts/obligations),
+  `GET /api/cards/:id/diff`, `POST …/run` (202 started / 409
+  at-capacity — `canStart` pre-check), `POST …/approve` (M5 atomic),
+  `POST …/reject {note}` (400 without note), `POST …/comments`.
+  Errors: `{error}` JSON — 400 bad input, 404 unknown id, 409 illegal
+  transition/obligations/at-capacity.
+- `src/server/index.ts` — `Bun.serve` on `127.0.0.1` (`HOST`/`PORT`
+  env override, default `config.serverPort` 4173; port 0 supported for
+  tests), static `web/dist` at `/` with SPA fallback (path-contained),
+  WS `/ws/board/:projectId` + `/ws/cards/:id` (log tap). Exports
+  `createServer(db, config, opts)` + `start()`. RouteContext carries
+  broadcast hooks; handlers broadcast `card_transition`/`run_started`/
+  `run_finished`/`run_event` after successful transitions.
+- `web/` — React 19 + Vite + Tailwind v4 (CSS-first `@import
+  "tailwindcss"`, zero `tailwind.config.js`) + shadcn/ui (`components.json`,
+  `button.tsx` on Radix Slot + cva) + lucide-react + dnd-kit +
+  CodeMirror read-only. Own `package.json`. 8-column virtualized
+  board (`@tanstack/react-virtual`; compact cards: name, stage badge,
+  confidence chip, attempt dots, wave tag, depth badge, SCC tag),
+  rich filters (text/stage/platform/wave/min-confidence/SCC-only),
+  concurrency indicator (`in_progress/maxConcurrency`), keyboard
+  shortcuts (`j`/`k`, `r`, `a`, `x`, `/`), wave-layered SVG DAG
+  (callees bottom, SCC highlighted, pan/zoom/scope, click→card),
+  static card detail (per-instance CodeMirror decompiled/disasm/strings,
+  proposals, diff) with REAL Run/Approve/Reject buttons.
+  Drag maps only to legal API transitions (ready→run, in_review→approve,
+  in_review→reject with prompt note); illegal drags surface a notice.
+- `src/cli.ts` — thin commands: `serve`, `import`, `export`, `gate`,
+  `run` over the M2–M7 seams (argv arrays only).
+- `tests/server.test.ts` — 13 tests, ephemeral port, seeded fixture,
+  temp web dist fixture as staticRoot (hermetic; real build proven by
+  `build:web`).
+
+### Resolved web versions (bun add, web/package.json)
+
+```
+react 19.3.1 · react-dom 19.3.1 · vite 7.3.8 · @vitejs/plugin-react 5.2.0
+tailwindcss 4.3.5 · @tailwindcss/vite 4.3.5
+lucide-react 1.89.0 · @dnd-kit/core 6.3.1 / sortable 10.0.0 / utilities 3.2.2
+@tanstack/react-virtual 3.14.33
+@codemirror/view 6.44.2 / state 6.7.6 / lang-cpp 6.0.3 / lang-javascript 6.2.5
+@radix-ui/react-slot 1.5.3 / react-dialog 1.3.4 · class-variance-authority 0.7.1
+clsx 2.1.1 · tailwind-merge 3.7.3 · typescript 7.0.2 (dev) · @types/react 19.3.3
+```
+
+Deviation recorded: first install picked vite `^6` + plugin-react
+`^6`, which fails to load (`ERR_PACKAGE_PATH_NOT_EXPORTED` on
+`vite/internal`). Aligned to vite 7.3.8 + plugin-react 5.2.0, which
+builds cleanly. `@tailwindcss/vite` is the Tailwind v4 integration
+(CSS-first; the dropped `@theme` block was replaced with `:root`
+vars because Biome 2.5 cannot parse Tailwind directives and the theme
+tokens were unused by components).
+
+### Deviations / limitations (documented, not hidden)
+
+1. **WS push scope (D19):** broadcasts fire from the API handlers
+   (run/approve/reject paths). Direct DB edits outside the server
+   (other processes, REPL, migrations) do NOT push — WS-passive
+   observers see them only after the next REST fetch/board reload.
+   M8 acceptance needs a transition event through the API path only.
+2. **Sync import limit:** `POST /api/projects/import` runs M3
+   `importProject` inline (pre-pass + REA container, ~25 min cold at
+   magpie scale). Fine for small fixtures; production imports should
+   use `src/cli.ts import` (documented in routes.ts header).
+3. **Static root:** `web/dist` default; override via
+   `createServer(opts.staticRoot)` or `REA_KANBAN_WEB_DIST`. Missing
+   dist serves JSON 404 with the path. Tests use a temp fixture dist
+   (hermetic, no build in-test).
+4. **Graph limit:** `?limit=` default 2000 nodes, `truncated` flag in
+   payload; payload is logical-level (per-binary instance edges
+   collapsed, external/thunk excluded per §8.12).
+5. **Biome:** zero edits to fleet `biome.jsonc` (no marker, but treated
+   as fleet-managed). Web sources made biome-clean in place; the two
+   scoped suppressions are positional attempt dots
+   (`noArrayIndexKey`, decoration has no identity) and the SVG graph
+   node click (`noStaticElementInteractions`). Added `web/dist/` to
+   repo-owned `.gitignore` (the existing `node_modules/` pattern
+   already covers `web/node_modules/`).
+
+### Verification (verbatim, HEAD feat/initial-mvp + M8 working tree)
+
+```text
+$ bun run build:web
+✓ built in 1.43s
+BUILD_WEB_EXIT:0
+
+$ bun test tests/server.test.ts
+ 13 pass
+ 0 fail
+ 58 expect() calls
+Ran 13 tests across 1 file. [107.00ms]
+
+$ bun test tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts tests/agents.test.ts tests/gates.test.ts tests/dispatch.test.ts
+ 105 pass
+ 0 fail
+ 561 expect() calls
+Ran 105 tests across 8 files. [6.08s]
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+exit 0 (no output)
+
+$ (cd web && bunx tsc --noEmit)   exit 0
+
+$ bun run lint
+Checked 61 files in 33ms. No fixes applied.
+Found 29 warnings. Found 1 info.
+LINT_EXIT:0
+```
+
+Scenarios pinned in `tests/server.test.ts`: projects shape (counts
+incl. parked), board 8-status grouping with two-binary instances +
+computed confidence, graph nodes/edges/sccGroups + truncation flag,
+`/` serves fixture dist (200, html content-type), unknown project
+404 JSON, WS board receives `card_transition` (in_review→ready) after
+an API reject, reject-without-note 400, run at-capacity 409
+(`started:false`, `outcome:"at_capacity"`, maxConcurrency=1 occupied),
+run unknown card 404, comment insert 201, card detail payload,
+out-of-band DB transition leaves the server healthy.
+
+No live CLI ran in tests (D20); the server suite's run path is never
+exercised to a live agent (at-capacity returns before dispatch).
