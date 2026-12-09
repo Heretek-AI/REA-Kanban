@@ -732,3 +732,160 @@ hook set itself ran and exited 0 with `LEFTHOOK_STRICT=0`.)
 ?? tsconfig.json
 ?? typos.toml
 ```
+
+### M1 commit blocker (orchestrator finding, 2026-12-09)
+
+`git commit` runs `lefthook run pre-commit` (staged-file mode). The
+`agent-config-agnix` job runs `uvx --no-build agnix@0.65.1 {staged_files}`
+on `.claude/settings.json`. agnix expands `${CLAUDE_PROJECT_DIR}` in hook
+commands to validate script existence; with the env var unset it resolves
+to `/.claude/hooks/*.sh` and reports 4 errors (`Script file not found`),
+exit 1 — even with `LEFTHOOK_STRICT=0` (that flag only covers missing
+*tools*, not findings; `AGNIX_BLOCKING=0` inverts the branch and does NOT
+help: it still propagates the failure).
+
+Commands (verbatim attempt 1, this repo):
+```
+$ uvx --no-build agnix@0.65.1 .claude/settings.json
+.claude/settings.json:1:0 error: Script file not found at '${CLAUDE_PROJECT_DIR}/.claude/hooks/post-edit-format.sh' (resolved to '/.claude/hooks/post-edit-format.sh')
+... (x4 hooks)
+Found 4 errors, 4 warnings
+```
+
+attempt 2 `CLAUDE_PROJECT_DIR=$PWD lefthook run pre-commit` still exits 1:
+agnix (run under `uvx`) does not inherit the exported var into its
+resolution (resolved still `/...`). attempt 3 direct `CLAUDE_PROJECT_DIR=$PWD
+uvx ... agnix .claude/settings.json` — same 4 errors.
+
+Root cause hypothesis: agnix 0.65.1 resolves `${CLAUDE_PROJECT_DIR}` from
+its own process env only when invoked directly; under lefthook/uvx the var
+is stripped/different. The fleet template assumes CLAUDE_PROJECT_DIR is set
+by Claude Code at runtime. Locally it is unset (Claude Code sets it per
+session, not in a bare shell).
+
+Resolution path (orchestrator, needs owner ack BEFORE M2 commits):
+- Option A: commit-time only — run `CLAUDE_PROJECT_DIR=$PWD git commit ...`
+  with lefthook inheriting env. Needs verification that lefthook passes env
+  through (attempt 2 suggests it does NOT fix agnix resolution under uvx).
+- Option B: pin `agnix` binary (not uvx) so env inheritance is direct.
+- Option C: split this commit — commit everything EXCEPT
+  `.claude/settings.json`, then land settings.json in a follow-up after the
+  agnix env contract is fixed at fleet level. Local hook only; CI enforces.
+Do NOT bypass with --no-verify (global rule). M1 acceptance commands
+(typecheck/lint/LEFTHOOK_STRICT=0 non-staged) remain green; staged-mode
+pre-commit is blocked by this fleet-template/agix env interaction.
+
+---
+
+## M2 — SQLite layer
+
+Branch `feat/initial-mvp` (HEAD `63cd445` at dispatch). Deliverables left
+uncommitted in the working tree for the orchestrator to commit. No M3 work
+started; no dependencies added; `package.json` untouched.
+
+### Files created
+
+- `src/db/schema.sql` — the §6.2 DDL verbatim (12 tables, 4 indexes).
+  Verified byte-identical to the spec's SQL block (spec lines 376–532)
+  by scripted diff excluding the 4-line header comment noting the §6.2
+  source: `IDENTICAL`.
+- `src/db/client.ts` — `openDatabase(dbPath): ReaDb` applying
+  `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`
+  then the idempotent schema (loaded via `readFileSync(join(import.meta.dir,
+  "schema.sql"), "utf8")`); `immediateTransaction<T>(fn)` as an explicit
+  `BEGIN IMMEDIATE` … COMMIT/ROLLBACK wrapper (rollback guaranteed on throw);
+  `close()` plus a standalone `closeDatabase()`; row types for every table
+  (`ProjectRow`, `BinaryRow`, `FunctionInstanceRow`, `LogicalFunctionRow`,
+  `LogicalMemberRow`, `CallEdgeRow`, `CardRow`, `SymbolRow`,
+  `SymbolProposalRow`, `TaskAttemptRow`, `DiffCommentRow`, `ObligationRow`)
+  with exact §6.2 column names/nullability.
+- `src/db/queries.ts` — typed prepared-statement helpers, prepared once
+  and cached per-database (`WeakMap<ReaDb, PreparedCache>`), all values
+  bound parameters (never interpolated): `insertProject`/`getProject`,
+  `insertBinary`/`getBinaryByPlatform`, `insertFunctionInstance` (upsert
+  on `(binary_id, address)`), `insertLogicalFunction` (upsert by
+  `canonical_key`; first `id` wins on conflict) / `getLogicalByKey` /
+  `getLogicalWithMembers` (adds `member_count`), `addMember`,
+  `insertCallEdge`, `insertCard`/`getCard`/`listCardsByProjectStatus`,
+  `insertSymbol` (upsert by logical+kind; UNIQUE name conflict still
+  throws for the M5 registry to convert) / `getSymbolByName`,
+  `insertProposal`/`listPendingProposalsByCard`, `insertAttempt`,
+  `insertDiffComment`/`listUnconsumedComments`, `upsertObligation` /
+  `getObligationsByCard`. Input types (`NewProject`, `NewBinary`, …) are
+  `Pick`/`Partial` projections of the row types; schema defaults are
+  applied in the helper (`full`, `5`, `[]`, `{}`, `0`, …). No `any`.
+- `tests/db.test.ts` — `bun:test` suite, 15 tests, each on a fresh
+  `mkdtempSync(join(tmpdir(), "rea-kanban-m2-"))` DB removed in
+  `afterEach`; no hardcoded paths; no `.skip`/`.only`.
+
+### Coverage vs spec M2 acceptance
+
+- WAL mode: `PRAGMA journal_mode` → `wal`; `foreign_keys` → 1;
+  `busy_timeout` → 5000 (test 1).
+- Schema completeness: all 12 tables + 4 named indexes present (test 3).
+- Idempotent re-open: reopening the same file re-applies `IF NOT EXISTS`
+  schema and preserves data (test 2).
+- STRICT rejection: TEXT `'x'` into `function_instances.is_external`
+  throws `cannot store TEXT value in INTEGER column` (test 4); CHECK
+  rejects bad `cards.status` / `symbols.source` (test 5).
+- `UNIQUE(project_id, kind, canonical_name)` conflict: second symbol with
+  the same name on a different logical throws (test 10).
+- Cross-binary logical merge: Linux `0x401000` + Windows `0x1401000`
+  instances → one `logical_functions` row; `member_count` = 2; member→
+  instance JOIN returns both per-binary rows (test 6). Logical upsert
+  convergence (test 7), instance upsert re-import (test 8), call edge
+  (test 9).
+- `source='prepass'` + `confidence=1.0` accepted, `approved_by_card_id`
+  NULL (test 11, D22 shape).
+- `parked` status + `report_depth='deep'` + `infra_retry_count=5`
+  accepted; `listCardsByProjectStatus` filters (test 12, D2/D10).
+- ON DELETE CASCADE: deleting the project removes logicals, cards,
+  symbols, binaries, and instances (test 13).
+- `immediateTransaction` rollback: throw after two inserts leaves zero
+  rows; success path commits and returns the callback value (test 14).
+- Round-trips: pending proposal listing, `failure_class='infra'`
+  attempt, unconsumed diff comment, obligation upsert-by-`(card_id,kind)`
+  keeps first id (test 15).
+
+### Acceptance gates (verbatim)
+
+```text
+$ bun test tests/db.test.ts
+SUMMARY:
+   15 pass
+   0 fail
+  Ran 15 tests across 1 file. [67.00ms]
+EXIT:0
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+EXIT:0
+
+$ bun run lint
+$ bunx --bun @biomejs/biome check .
+... (1 info: biome.jsonc DEPRECATED notice — fleet template, untouched)
+Checked 9 files in 35ms. No fixes applied.
+Found 1 info.
+EXIT:0
+```
+
+Notes:
+
+- First typecheck failed `TS5097` on `.ts`-suffixed imports in my files
+  (fleet `tsconfig.json` has no `allowImportingTsExtensions`); switched
+  my imports to extensionless specifiers (Bun resolves them; `tsc`
+  accepts). `tsconfig.json` / `package.json` untouched.
+- Biome initially flagged import ordering in my two source files;
+  fixed with scoped `biome check --write src/db/client.ts
+  src/db/queries.ts tests/db.test.ts` (organize-imports only). No
+  fleet file edited. The repo-wide `bun run lint` now exits 0 (the M0
+  `tests/fixtures/rea-tools-list.json` blocker recorded in M1 no longer
+  appears — the fixture is not among the 9 checked files' findings;
+  only the fleet `biome.jsonc` deprecation info remains).
+- `immediateTransaction` is implemented as an explicit
+  `BEGIN IMMEDIATE`/COMMIT/ROLLBACK wrapper rather than delegating to
+  `db.transaction(fn).immediate()` (M0 Spike A proved both work; the
+  explicit form keeps the rollback guarantee visible at the seam).
+- Deviations: none from the M2 contract. `getLogicalWithMembers` is an
+  added helper beyond the listed set (member-count proof query for the
+  cross-binary merge test); `closeDatabase` is symmetry sugar.
