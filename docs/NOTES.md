@@ -994,3 +994,175 @@ M3 may proceed with these budgets written into config: `GHIDRA_HEADLESS_MAXMEM=1
 `REA_GHIDRA_CHECKPOINT_DIR` enabled (cold 1484.3s once, ~20s warm restores),
 `REA_MCP_MAX_RESPONSE_BYTES=268435456`. No analyzer overrides (checkpoint
 mode excludes them; the default analyzer preset completed unaided).
+
+---
+
+## M3 — REA client, pre-pass & importer
+
+Branch `feat/initial-mvp` (HEAD `81f7d74` at dispatch). Deliverables left
+uncommitted in the working tree for the orchestrator to commit. No M4 work
+started (scheduler seeding is M4's job — the importer calls the `seedCards`
+seam exported from `src/rea/importer.ts`, TODO(M4) placeholder, same
+signature); no dependencies added; `package.json` untouched; no fleet files
+edited; no machine-local paths in tracked code.
+
+### Files created
+
+- `src/rea/schema.ts` — Zod schemas for every REA/unstrip shape the importer
+  consumes, derived ONLY from captured artifacts
+  (`tests/fixtures/rea-tools-list.json` 274-tool catalog,
+  `.scratch/mcp-tiny-raw.ndjson` + `.scratch/mcp-analyze-complete.ndjson`
+  tiny-ELF round-trip, `.scratch/rea-da2-*.ndjson` magpie dumps, and the
+  pinned unstrip binary's live `-f json` / `-f json --xrefs` output).
+  Exports `parseOpenBinaryResult`, `parseBinaryOverview`,
+  `parseInventorySummary`, `parseInventoryPageRow`, `parseAnalyzeDossier`,
+  `parseUnstripDocument`, `parseUnstripXrefs`, `structuredContentOf` — all
+  THROW `ZodError` (or a verbatim-text `Error` for `isError` envelopes) on
+  mismatch; tests rely on the throw.
+- `src/rea/client.ts` — minimal stdio JSON-RPC MCP client over `Bun.spawn`
+  argv `["docker","exec","-i","-e",…]` with the D-a2-passed escalated env
+  (`GHIDRA_HEADLESS_MAXMEM=16G`,
+  `REA_GHIDRA_STARTUP_TIMEOUT_MS=3600000`,
+  `REA_GHIDRA_CHECKPOINT_DIR=/work-rw/rea-checkpoints`,
+  `REA_MCP_MAX_RESPONSE_BYTES=268435456`). `initialize()` (protocol
+  `2024-11-05`), `listTools()`, `callTool(name, args, timeoutMs?)` with a
+  3600s default per-call timeout; id-keyed response buffering (progress
+  lines ignored); timeout/exit kills the process group. `ensureContainer()`
+  is idempotent via `docker inspect` (`start` if exited, `run` if absent —
+  read-only `targetsDir:/targets:ro,z` + `workDir:/work-rw:z` mounts,
+  SELinux `:z` per the Spike C finding, uid/gid 1000). NO shell strings.
+- `src/rea/prepass.ts` (D22) — pinned unstrip 2.2.0 argv spawn
+  (`--info` for main module + Go version, `-f json` for functions,
+  `-f json --xrefs` for direct call edges); binary resolution
+  `UNSTRIP_BIN` env > `.scratch/tools/unstrip` (repo-root-relative) >
+  `which unstrip`. Origin classification (documented, deterministic;
+  validated against the Spike D-b census): main-module/`main` prefix →
+  `own`; `runtime.`/`runtime/` → `runtime`; `type:.`/`go:` → `stdlib`;
+  `vendor/` → `vendor`; bare `pkg.Func` → `stdlib` iff the root is in the
+  GOROOT set (`fmt`, `net`, `crypto`, …); multi-segment paths → `stdlib`
+  iff the first segment is `internal`/a GOROOT root (`net/http`,
+  `internal/abi`), else `vendor` (dotted module roots). `fingerprintBinary()`
+  is the no-op `diec` seam (returns `null`, downloads nothing).
+- `src/rea/importer.ts` — `importBinary(db, config, projectId, binaryPath,
+  platform, opts)` + `importProject(...)`. SHA-256 (Node crypto, read-only);
+  prepass → REA (`open_binary` + `list_procedures` page via
+  `inspect_analysis_view` native-inventory, `list_strings` parent/count,
+  `binary_overview`); pure merge (`planBinaryMerge`: address join within a
+  binary, Go-symbol join across binaries) → upserts on
+  `binaries`/`function_instances`/`logical_functions`/`logical_members`/
+  `call_edges`; D22 auto-resolve (`source='prepass'`, `confidence=1.0`, no
+  cards) for non-`own` logicals with a recovered signature; `seedCards`
+  seam seeds both stage cards for `own` logicals (Stage 1 `ready` for
+  leaves with no unresolved callee, else `blocked`; Stage 2 always
+  `blocked`, D9). `EXTERNAL:0xN` pseudo-instances stay as instance rows but
+  never become logicals/cards. Idempotent re-import (identical row counts,
+  verified live below).
+- `tests/rea.test.ts` (14 tests, offline — NO docker/network) +
+  `tests/fixtures/rea-list-procedures-{linux,windows}.json`,
+  `unstrip-linux.json`, `unstrip-xrefs-linux.json` (small synthetic payloads
+  in the CAPTURED shapes). Cases: schema parses captured shapes and rejects
+  malformed dumps (ZodError); `isError` envelopes throw verbatim text;
+  classification census assertions; canonical-key no-guess-merge; stdlib
+  logical auto-resolved with zero cards + own logical carded both stages;
+  two-binary shared Go symbol → ONE logical with 2 members; re-import
+  idempotent; client argv construction (`-e` budgets, `:ro,z` mounts).
+
+### REA tool-name surprises vs the catalog (none blocking)
+
+- `list_procedures`/`list_strings` at magpie scale deliver a **summary
+  projection only** (`normalized_result.kind="summary"`, 9,766 bytes,
+  `parent_evidence_id` to paged retained Evidence). The full rows come back
+  via `inspect_analysis_view` `{source:{kind:"retained-evidence",
+  evidence_id}, view:{kind:"native-inventory", offset, limit}}` →
+  `{rows:[{source_index, record:{address,value,symbol,procedure}}],
+  coverage}` — the D-a2c-proven paging shape, now schema-pinned. Small
+  binaries (tiny ELF) deliver `normalized_result` as a direct entries array.
+  Both shapes handled; the schema accepts either. Tool names themselves
+  match the catalog exactly (`open_binary`, `list_procedures`,
+  `list_strings`, `binary_overview`, `inspect_analysis_view`,
+  `analyze_function`, `close_binary`); no p-code/HighSymbol tools exist
+  (unchanged from Spike C) — dossier facet `native_value_flow` only.
+
+### `diec` fingerprint — NOT VERIFIED (unchanged)
+
+`diec` remains not installed; M0 recorded HTTP 404 from the GitHub releases
+endpoint after 3 bounded attempts. Per dispatch, no further download was
+attempted (≤3 attempts rule already exhausted in M0). `fingerprintBinary()`
+returns `null`; the seam is documented in `prepass.ts`.
+
+### Live warm-checkpoint smoke (manual, NOT in automated tests) — PASS
+
+One warm import of magpie Linux end-to-end (container `rea-agent-ghidra`
+already running with the D-a2 published checkpoint; target parsed, never
+executed). Script: `.scratch/m3-live-smoke.ts`
+(`timeout 900 bun run .scratch/m3-live-smoke.ts`, run twice — second run is
+the idempotent re-import):
+
+```text
+elapsed_s 44.1
+{
+  "projectId": "magpie", "platform": "linux-amd64",
+  "binaryId": "bin:magpie:linux-amd64",
+  "sha256": "f9e50e654c5d57ae32a796c7f01a026c24c8cd1bbf71b65f944cbf4a25d063af",
+  "imageBase": "0x400000", "instances": 85302, "logicals": 84666,
+  "autoResolved": 24030, "cardsSeeded": 38292, "edges": 412755,
+  "reaProcedureCount": 84719, "reaStringCount": 152395, "fingerprint": null
+}
+DB: { binaries: 1, instances: 85302, logicals: 84666, members: 84945,
+      edges: 412755, cards: 76584, symbols: 24030 }
+seedCards again (idempotent): 38292
+DB after re-seed: { cards: 76584 }
+M3_LIVE_SMOKE_DONE
+```
+
+Reconciliation: REA `procedure_count` 84,719 (D-a2 overview) vs 85,302
+instance rows = 84,719 REA rows + 583 pre-pass-only pclntab entries Ghidra
+didn't surface as procedures (union join by address; 357 `EXTERNAL:` rows
+kept as instances, excluded from logicals). Own logicals 38,292 = 37,567
+main-module (unstrip, matching the D-b bake-off exactly) + 725 REA-named
+`main.*`/Go-named rows with no pre-pass record (`reaOnlyOrigin` → `own`,
+conservative default). Origns: own 38,292 / runtime 1,668 / stdlib 15,989 /
+vendor 28,717 = 84,666 logicals. Cards: 76,584 = 38,292 own × 2 stages
+(all Stage 1 `ready` in this placeholder — every own logical's callees are
+auto-resolved or self, so the leaf test passes for all; M4 refines with
+SCC/per-card unlock). Auto-resolved symbols 24,030 (all `source='prepass'`).
+First smoke attempt (pre-fix `seedCards`) persisted the merge transaction
+then timed out in the per-logical SQL join seeding (0 cards); the seeder was
+rewritten to a single in-memory pass (`computeLeafLogicals`,
+O(instances+edges)) and the re-import above proves the full path + identical
+row counts. Cold-path budgets unchanged (3600s) — a cold magpie import
+would take ~1,484s per D-a2; this smoke took the warm ~44s path.
+
+### Acceptance gates (verbatim)
+
+```text
+$ bun test tests/rea.test.ts
+ 14 pass
+  0 fail
+ 67 expect() calls
+Ran 14 tests across 1 file. [85.00ms]
+REA_EXIT:0
+
+$ bun test tests/db.test.ts
+ 15 pass
+  0 fail
+ 45 expect() calls
+Ran 15 tests across 1 file. [65.00ms]
+DB_EXIT:0
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+TYPECHECK_EXIT:0
+
+$ bun run lint
+$ bunx --bun @biomejs/biome check .
+Checked 18 files in 31ms. No fixes applied.
+Found 1 info.   (fleet biome.jsonc DEPRECATED notice — untouched)
+LINT_EXIT:0
+```
+
+Deviations: none from the M3 contract. `queries.ts` untouched (existing
+helpers sufficed; member/edge/card idempotency lives in the importer seam
+helpers). M4 note: reimplement `seedCards` (same export/signature) with
+Tarjan metadata + SCC unit-unlock + Stage-1→Stage-2 gating; the M3
+placeholder's all-`ready` Stage 1s will become caller-aware.
