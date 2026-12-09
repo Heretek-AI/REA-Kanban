@@ -1,0 +1,468 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+
+/**
+ * Git worktree manager (spec §7 M5.1, D7/D17).
+ *
+ * Every git invocation is an argv-array spawn (`Bun.spawn(["git", …])`) —
+ * no shell strings anywhere (spec §2 hard rule). Worktrees live under
+ * `<dataDir>/worktrees/<cardId>/` outside the target repo (D17) and are
+ * registered against it; one branch per card: `rea/fn-<slug>-s<stage>`.
+ *
+ * Failure discipline:
+ * - {@link mergeWorktreeBranch} never force-merges; conflict/dirty tree
+ *   yields a typed {@link WorktreeMergeError} carrying the conflicting
+ *   files the caller can surface verbatim.
+ * - {@link removeWorktree} refuses a dirty worktree unless `force`.
+ * - Path validation rejects `..` escapes before any spawn; a linked
+ *   worktree's `.git` is a FILE, so membership is proven with
+ *   `git -C <dir> rev-parse --is-inside-work-tree` (spec §8.8).
+ */
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/** Base class for every worktree-manager failure (typed, no bare throws). */
+export class WorktreeError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "WorktreeError";
+    this.code = code;
+  }
+}
+
+/** Merge failure: conflict, dirty tree, or unknown branch/base. Never forced. */
+export class WorktreeMergeError extends WorktreeError {
+  readonly conflictingFiles: string[];
+  constructor(message: string, conflictingFiles: string[] = []) {
+    super("merge_failed", message);
+    this.name = "WorktreeMergeError";
+    this.conflictingFiles = conflictingFiles;
+  }
+}
+
+/** Refusing to remove a dirty worktree without `force`. */
+export class WorktreeDirtyError extends WorktreeError {
+  constructor(message: string) {
+    super("worktree_dirty", message);
+    this.name = "WorktreeDirtyError";
+  }
+}
+
+/** A path argument escaped its required root (spec §2 path containment). */
+export class WorktreePathError extends WorktreeError {
+  constructor(message: string) {
+    super("bad_path", message);
+    this.name = "WorktreePathError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Slug / branch naming (D7)
+// ---------------------------------------------------------------------------
+
+/** Max length of the slug segment of a card branch name. */
+export const MAX_SLUG_LENGTH = 40;
+
+function shortHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 8);
+}
+
+/**
+ * Slugify a Go symbol for branch names / path segments (spec §8.5): `/`
+ * and `.` separators, every run of non-alphanumerics collapses to `-`,
+ * lowercase, leading/trailing `-` trimmed. When the slug exceeds
+ * {@link MAX_SLUG_LENGTH} characters it is truncated and suffixed with
+ * `-<8 hex sha256>` of the ORIGINAL symbol so distinct long symbols
+ * never collide. Symbols containing only separators slugify to `fn`.
+ */
+export function slugifySymbol(symbol: string): string {
+  const base = symbol
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (base.length === 0) return "fn";
+  if (base.length <= MAX_SLUG_LENGTH) return base;
+  const cut = base.slice(0, MAX_SLUG_LENGTH - 9).replace(/-+$/g, "");
+  return `${cut}-${shortHash(symbol)}`;
+}
+
+/**
+ * Card branch name `rea/fn-<slug>-s<stage>` (D7). The Go symbol here is
+ * the logical's canonical key (or display name fallback) — never raw
+ * interpolated into a shell string (spec §8.5).
+ */
+export function branchNameFor(symbol: string, stage: number): string {
+  if (stage !== 1 && stage !== 2) {
+    throw new WorktreeError("bad_stage", `stage must be 1 or 2, got ${stage}`);
+  }
+  return `rea/fn-${slugifySymbol(symbol)}-s${stage}`;
+}
+
+/** Default worktree path for a card: `<dataDir>/worktrees/<cardId>`. */
+export function worktreePathFor(dataDir: string, cardId: string): string {
+  if (cardId.includes("/") || cardId.includes("\\") || cardId.includes("..")) {
+    throw new WorktreePathError(`cardId must be a single path segment: ${cardId}`);
+  }
+  return join(dataDir, "worktrees", cardId);
+}
+
+// ---------------------------------------------------------------------------
+// Path validation
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve `candidate` against `root` and require the result to stay
+ * inside `root` (exact boundary: never the root itself for a worktree,
+ * never `..`-escaping). Returns the absolute, `..`-free path.
+ */
+export function assertInsideRoot(root: string, candidate: string): string {
+  const absRoot = resolve(root);
+  const abs = resolve(candidate);
+  const rel = abs.startsWith(absRoot + sep) ? abs.slice(absRoot.length + 1) : null;
+  if (rel === null || rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) {
+    throw new WorktreePathError(`path ${candidate} escapes root ${root}`);
+  }
+  return abs;
+}
+
+/** Require `path` to contain no `..` segment (pre-spawn sanity check). */
+export function assertNoParentTraversal(path: string, label: string): void {
+  const parts = path.split(/[\\/]/);
+  if (parts.includes("..")) {
+    throw new WorktreePathError(`${label} contains a '..' segment: ${path}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// argv-array git runner
+// ---------------------------------------------------------------------------
+
+interface GitResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Run one `git` argv array to completion (argv only, never a shell string). */
+async function runGit(argv: string[], cwd?: string): Promise<GitResult> {
+  const proc = Bun.spawn(argv, {
+    ...(cwd !== undefined ? { cwd } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const exitCode = await proc.exited;
+  return { exitCode, stdout, stderr };
+}
+
+function gitError(argv: string[], result: GitResult): WorktreeError {
+  const tail = (result.stderr || result.stdout).trim().split("\n").slice(-3).join(" | ");
+  return new WorktreeError(
+    "git_failed",
+    `git ${argv.slice(1).join(" ")} failed (${result.exitCode}): ${tail}`,
+  );
+}
+
+/**
+ * True when `dir` proves inside a git work tree via
+ * `git -C <dir> rev-parse --is-inside-work-tree` — the only sound probe
+ * for linked worktrees whose `.git` is a file (spec §8.8).
+ */
+export async function isInsideWorkTree(dir: string): Promise<boolean> {
+  assertNoParentTraversal(dir, "dir");
+  const result = await runGit(["git", "-C", dir, "rev-parse", "--is-inside-work-tree"]);
+  return result.exitCode === 0 && result.stdout.trim() === "true";
+}
+
+/** Current HEAD sha of the repo at `repoPath` (via `rev-parse HEAD`). */
+export async function headSha(repoPath: string): Promise<string> {
+  const result = await runGit(["git", "-C", repoPath, "rev-parse", "HEAD"]);
+  if (result.exitCode !== 0) throw gitError(["git", "-C", repoPath, "rev-parse", "HEAD"], result);
+  return result.stdout.trim();
+}
+
+// ---------------------------------------------------------------------------
+// createWorktree
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a linked worktree at `worktreePath` on a NEW branch
+ * `branchName` cut from `baseRef` (default HEAD). The parent dir is
+ * created. Rejects: a `..`-traversing path, a non-card branch name, an
+ * already-registered worktree at the path, or a branch that already
+ * exists (git enforces the last two; the checks here keep the crate's
+ * diagnostics deterministic). Worktrees live under
+ * `<dataDir>/worktrees/<cardId>/` (D17) — see {@link worktreePathFor}.
+ */
+export async function createWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branchName: string,
+  baseRef?: string,
+): Promise<{ worktreePath: string; branchName: string }> {
+  assertNoParentTraversal(repoPath, "repoPath");
+  assertNoParentTraversal(worktreePath, "worktreePath");
+  if (!branchName.startsWith("rea/fn-")) {
+    throw new WorktreeError(
+      "bad_branch",
+      `branch must match rea/fn-<slug>-s<stage>: ${branchName}`,
+    );
+  }
+  if (existsSync(join(worktreePath, ".git"))) {
+    throw new WorktreeError("worktree_exists", `worktree already registered: ${worktreePath}`);
+  }
+  mkdirSync(resolve(worktreePath, ".."), { recursive: true });
+  const base = baseRef ?? "HEAD";
+  const argv = ["git", "-C", repoPath, "worktree", "add", "-b", branchName, worktreePath, base];
+  const result = await runGit(argv);
+  if (result.exitCode !== 0) throw gitError(argv, result);
+  return { worktreePath, branchName };
+}
+
+// ---------------------------------------------------------------------------
+// getWorktreeDiff
+// ---------------------------------------------------------------------------
+
+/**
+ * Combined staged+unstaged diff text of a worktree (never shell
+ * quoting): `git diff HEAD` in the worktree covers both. Returns ""
+ * for a clean worktree. Validates work-tree membership first (a
+ * linked worktree's `.git` is a file — membership comes from git).
+ */
+export async function getWorktreeDiff(worktreePath: string): Promise<string> {
+  assertNoParentTraversal(worktreePath, "worktreePath");
+  if (!(await isInsideWorkTree(worktreePath))) {
+    throw new WorktreeError("not_a_worktree", `not inside a work tree: ${worktreePath}`);
+  }
+  const argv = ["git", "-C", worktreePath, "diff", "HEAD"];
+  const result = await runGit(argv);
+  if (result.exitCode !== 0) throw gitError(argv, result);
+  return result.stdout;
+}
+
+/** True when the worktree has any uncommitted change (staged or not). */
+export async function isWorktreeDirty(worktreePath: string): Promise<boolean> {
+  assertNoParentTraversal(worktreePath, "worktreePath");
+  const argv = ["git", "-C", worktreePath, "status", "--porcelain"];
+  const result = await runGit(argv);
+  if (result.exitCode !== 0) throw gitError(argv, result);
+  return result.stdout.trim().length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// mergeWorktreeBranch
+// ---------------------------------------------------------------------------
+
+export interface MergeResult {
+  /** The merge commit sha (or HEAD sha when already up to date). */
+  mergeSha: string;
+  /** True when the branch was already contained in baseRef (no merge). */
+  alreadyUpToDate: boolean;
+}
+
+/**
+ * Merge `branchName` into `baseRef` (default: current HEAD branch)
+ * with `--no-ff` so every card lands as an auditable merge commit
+ * (D14). NEVER force: a dirty main tree, a conflict, or an unknown
+ * ref yields a typed {@link WorktreeMergeError} — conflicts leave the
+ * tree mid-merge for human inspection, never auto-resolved, never
+ * `merge --abort`ed silently (the abort happens only after the
+ * conflicting-file list is built, so the caller can report it).
+ */
+export async function mergeWorktreeBranch(
+  repoPath: string,
+  branchName: string,
+  baseRef?: string,
+): Promise<MergeResult> {
+  assertNoParentTraversal(repoPath, "repoPath");
+  assertNoParentTraversal(branchName, "branchName");
+
+  const base = baseRef ?? "HEAD";
+  const status = await runGit(["git", "-C", repoPath, "status", "--porcelain"]);
+  if (status.exitCode !== 0) throw gitError(["git", "-C", repoPath, "status"], status);
+  if (status.stdout.trim().length > 0) {
+    throw new WorktreeMergeError(
+      `refusing to merge ${branchName}: main worktree is dirty:\n${status.stdout.trim().slice(0, 2000)}`,
+    );
+  }
+
+  // Verify both refs exist before attempting the merge.
+  for (const ref of [base, branchName]) {
+    const check = await runGit(["git", "-C", repoPath, "rev-parse", "--verify", ref]);
+    if (check.exitCode !== 0) {
+      throw new WorktreeMergeError(`mergeWorktreeBranch: unknown ref ${ref}`);
+    }
+  }
+
+  const tree = await runGit(["git", "-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"]);
+  if (tree.exitCode !== 0) throw gitError(["git", "-C", repoPath, "rev-parse"], tree);
+  const currentBranch = tree.stdout.trim();
+  if (base !== "HEAD" && currentBranch !== base) {
+    const sw = await runGit(["git", "-C", repoPath, "checkout", base]);
+    if (sw.exitCode !== 0) throw gitError(["git", "-C", repoPath, "checkout", base], sw);
+  }
+
+  const mergeArgv = [
+    "git",
+    "-C",
+    repoPath,
+    "merge",
+    "--no-ff",
+    "-m",
+    `Merge branch '${branchName}'`,
+    branchName,
+  ];
+  const merged = await runGit(mergeArgv);
+  if (merged.exitCode !== 0) {
+    const names = await runGit(["git", "-C", repoPath, "diff", "--name-only", "--diff-filter=U"]);
+    const files = names.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0)
+      .sort();
+    await runGit(["git", "-C", repoPath, "merge", "--abort"]);
+    throw new WorktreeMergeError(
+      `merge of ${branchName} failed: ${(merged.stderr || merged.stdout).trim().split("\n").slice(-3).join(" | ")}`,
+      files,
+    );
+  }
+
+  const out = merged.stdout;
+  const sha = await headSha(repoPath);
+  return { mergeSha: sha, alreadyUpToDate: out.includes("Already up to date") };
+}
+
+// ---------------------------------------------------------------------------
+// removeWorktree / pruneOrphanWorktrees
+// ---------------------------------------------------------------------------
+
+export interface RemoveWorktreeOptions {
+  /** Delete the card branch after removal (`--force` segment semantics). */
+  deleteBranch?: boolean;
+  /**
+   * Allow removal of a dirty worktree. Default false: dirty trees are
+   * refused with {@link WorktreeDirtyError} — card work is never
+   * silently discarded (D14 approval removes the worktree only after
+   * a successful merge).
+   */
+  force?: boolean;
+}
+
+/**
+ * Safely remove a linked worktree registered against `repoPath`.
+ * Refuses (typed {@link WorktreeDirtyError}) when the worktree is
+ * dirty and `force` is not set. With `deleteBranch`, deletes the
+ * card branch afterwards. Never deletes a directory that is not a
+ * registered worktree of this repo (git itself enforces this).
+ */
+export async function removeWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branchName: string,
+  opts: RemoveWorktreeOptions = {},
+): Promise<{ removed: boolean; branchDeleted: boolean }> {
+  assertNoParentTraversal(repoPath, "repoPath");
+  assertNoParentTraversal(worktreePath, "worktreePath");
+  assertNoParentTraversal(branchName, "branchName");
+
+  if (opts.force !== true && (await isWorktreeDirty(worktreePath))) {
+    throw new WorktreeDirtyError(
+      `refusing to remove dirty worktree ${worktreePath} (pass force:true to override)`,
+    );
+  }
+  const argv = [
+    "git",
+    "-C",
+    repoPath,
+    "worktree",
+    "remove",
+    ...(opts.force === true ? ["--force"] : []),
+    worktreePath,
+  ];
+  const result = await runGit(argv);
+  if (result.exitCode !== 0) throw gitError(argv, result);
+
+  let branchDeleted = false;
+  if (opts.deleteBranch === true) {
+    const del = await runGit(["git", "-C", repoPath, "branch", "-D", branchName]);
+    if (del.exitCode !== 0)
+      throw gitError(["git", "-C", repoPath, "branch", "-D", branchName], del);
+    branchDeleted = true;
+  }
+  return { removed: true, branchDeleted };
+}
+
+/** One registered worktree as parsed from `git worktree list --porcelain`. */
+export interface WorktreeListEntry {
+  path: string;
+  branch: string | null;
+  head: string | null;
+  bare: boolean;
+}
+
+/** Parse `git worktree list --porcelain` output (deterministic, sorted by path in callers). */
+export function parseWorktreeList(porcelain: string): WorktreeListEntry[] {
+  const entries: WorktreeListEntry[] = [];
+  let current: WorktreeListEntry | null = null;
+  for (const raw of porcelain.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("worktree ")) {
+      current = {
+        path: line.slice("worktree ".length).trim(),
+        branch: null,
+        head: null,
+        bare: false,
+      };
+      entries.push(current);
+    } else if (current !== null && line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length).trim();
+    } else if (current !== null && line.startsWith("branch ")) {
+      current.branch = line.slice("branch ".length).replace("refs/heads/", "");
+    } else if (current !== null && line === "bare") {
+      current.bare = true;
+    }
+  }
+  return entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * Prune orphan worktree registrations (directories deleted out from
+ * under git) via `git worktree prune`. Returns the pruned paths git
+ * reported (expired registrations), sorted.
+ */
+export async function pruneOrphanWorktrees(repoPath: string): Promise<string[]> {
+  assertNoParentTraversal(repoPath, "repoPath");
+  const before = await runGit(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
+  if (before.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "list"], before);
+  const known = new Set(parseWorktreeList(before.stdout).map((e) => e.path));
+
+  const prune = await runGit(["git", "-C", repoPath, "worktree", "prune", "-v"]);
+  if (prune.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "prune"], prune);
+  const pruned: string[] = [];
+  for (const line of prune.stdout.split("\n")) {
+    const m = /^Pruning (.+?) .*$/.exec(line.trim());
+    if (m?.[1] !== undefined && known.has(m[1])) pruned.push(m[1]);
+  }
+  return pruned.sort();
+}
+
+/**
+ * Canonicalize a path for registry comparison (realpath when it
+ * exists, else the lexical resolution). Exported for callers that
+ * compare worktree paths against `git worktree list` output.
+ */
+export function canonicalPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}

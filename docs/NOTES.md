@@ -1338,3 +1338,203 @@ rather than reimplementing. `transitionCard` is the ONLY legal
 transition path — M5/M7 must go through it (status writes elsewhere
 would bypass the §6.2 map); `markCallersStale`/`recomputeUnblockedCards`
 already route through it internally via the same map.
+
+## M5 — Worktree, bundle & symbol registry
+
+Branch `feat/initial-mvp` on top of `8fbfe2b` (M4). Worker left all
+deliverables uncommitted in the working tree for the orchestrator.
+
+### Files created
+
+- `src/git/worktree.ts` — argv-array git only (`Bun.spawn(["git", …])`,
+  never shell strings). `createWorktree` (`git worktree add -b`, `rea/fn-*`
+  enforced), `getWorktreeDiff` (`git diff HEAD` = staged+unstaged),
+  `mergeWorktreeBranch` (`--no-ff`, dirty/conflict → typed
+  `WorktreeMergeError` with sorted conflicting files, merge aborted after
+  the list is built, never forced), `removeWorktree` (refuses dirty trees
+  with `WorktreeDirtyError` unless `force`), `pruneOrphanWorktrees`.
+  `slugifySymbol`/`branchNameFor` (`rea/fn-<slug>-s<stage>`; `/`/`.`/
+  non-alnum → `-`, lowercase, truncate at 40 with 8-hex sha256 suffix so
+  distinct long symbols never collide) and `worktreePathFor`
+  (`<dataDir>/worktrees/<cardId>`). Path validation: literal `..` segments
+  refused pre-spawn; membership proven via
+  `git -C <dir> rev-parse --is-inside-work-tree` (a linked worktree's `.git`
+  is a FILE — spec §8.8).
+- `src/context/assembler.ts` — `assembleBundle(db, cardId, worktreePath,
+  config, opts)` writes `.rea-context/task.json` + `PROMPT.md`, excluded via
+  the worktree `.git/info/exclude` (see deviation 1) and content-addressed:
+  `bundleSha256 = sha256(task.json + PROMPT.md + evidence)` over
+  `stableStringify` (sorted keys at every depth) — identical logical state
+  ⇒ identical digest, stable across two assemblies (test-pinned). Bundle
+  content ONLY: per-instance evidence for the card's logical (both
+  binaries: disassembly, decompiled C, strings from `function_instances`),
+  approved callee table (name/signature/summary), SCC-peer stubs
+  (`ghidra_name` only), and the output contract — Stage 1 RE-report JSON
+  honoring `report_depth` (deep additionally REQUIRES `algorithm_notes` +
+  `types_json`; full short form) with the D23 evidence-anchor requirement
+  documented; Stage 2 target file path (slugified canonical key + language
+  extension — never a source path) + `config.gateCommands` argv arrays.
+  Retry opts inline prior gate stderr + agent-log tail + unconsumed
+  `diff_comments`, stamped `consumed_at` inside an immediate transaction
+  (consumed exactly once, by the bundle the next agent sees, D21). Reads
+  ONLY SQLite rows + the vendored skill — never a source tree (D16;
+  test plants a marker-bearing fake source tree and asserts absence).
+- `src/symbols/registry.ts` (D23, inside `immediateTransaction`):
+  `proposeSymbol` validates `^[A-Za-z_][A-Za-z0-9_]*$`; a name claimed by a
+  DIFFERENT logical in `symbols` is stored `status='conflict'` with
+  `conflict_reason` and returns `{ok:false, code:'conflict'}`; every
+  `evidence_json` claim `{binary_sha256, address,
+  disasm_offset|string_xref|rtype_va}` must resolve (binary row by sha256;
+  instance row at address; offset within disassembly length; string
+  present in `strings_json`; `rtype_va` present in strings/disassembly) —
+  unresolvable ⇒ REJECTED `{ok:false, code:'unresolvable_anchor',
+  failureClass:'code'}`, nothing stored pending. Computed confidence =
+  anchorCoverage × sourceFactor (`SOURCE_FACTORS`: exact-anchor 1.0,
+  reflection 0.9, agent 1.0 — agent proposals are anchor-backed by
+  construction, so the factor is 1.0 and partial coverage lowers the
+  product), clamped [0,1]; the agent-advisory number is never stored.
+  Signature unification: `extractParamTypes` (documented limits: first
+  balanced paren pair, top-level comma split, type-token per parameter,
+  stars/whitespace normalized, pointer templates reduced to their first
+  token) compared positionally against the approved record's types —
+  contradiction fails the `signature` obligation (stored with detail;
+  the proposal may pend but approval is blocked until an explicit
+  recorded override). Obligations (`name`/`signature`/`evidence_anchors`)
+  seeded on first proposal per card. `approveCardProposals` is atomic:
+  promote pending → `symbols` (version bump on re-approval), mark
+  proposals `accepted`, satisfy obligations (override recorded when
+  supplied), `in_review→approved` via `transitionCard` in the same
+  transaction when the card sits in_review (D14 — unlock math keys off
+  card status), `markCallersStale` on rename/signature change (M4),
+  `recomputeUnblockedCards` (M4), `exportArtifacts`. Joining an ambient
+  transaction mirrors the scheduler seam (`db.inTransaction`).
+- `src/symbols/exporter.ts` — byte-deterministic into
+  `<target_repo>/rea/`: `symbols.json` (2-space indent + trailing newline,
+  sorted by `canonical_key`; per-logical entries incl. per-instance
+  `{platform, address, go_symbol}` + canonical name/signature/confidence/
+  source/version), `rea_symbols.h` (`#pragma once`, forward decls,
+  `/* platform 0x… */` comment per instance, sorted),
+  `import_symbols_ghidra.py` (Py2/3: no f-strings, no `pathlib`; embedded
+  stable-JSON table applied via the Ghidra scripting API). No timestamps
+  anywhere; double-export SHA-256 identical ×3 files (test-pinned).
+- `src/mcp/server.ts` — our board MCP (stdio line-delimited JSON-RPC 2.0,
+  mirroring `src/rea/client.ts` framing server-side; distinct from upstream
+  REA MCP): `initialize`/`tools/list`/`tools/call`; tools
+  `rea_get_symbol(address|go_symbol)`, `rea_search_symbols(query)`,
+  `rea_list_callee_symbols(logicalId)`, `rea_propose_symbol(...)` thin
+  wrappers over registry/queries. No new deps.
+- `src/context/skill/{skill-full,skill-deep}.md` — vendored RE skill,
+  adapted (NOT copied wholesale) from the REA `reverse-engineer-anything`
+  skill (morluto/rea, MIT) §Work summary-first/§Plan broader/§Finish +
+  `references/evidence-workflows.md`, plus the EncidXVII playbook shape
+  (multi-pass deep reconstruction: control flow → algorithm skeleton →
+  types/calling convention → unknowns ledger) mapped to `report_depth`
+  (full=checklist, deep=playbook). Attribution + pin header in each file
+  (upstream skill v63 metadata; M0 catalog `tests/fixtures/rea-tools-list.json`,
+  274 tools; pinned image digest per §Spike C). Assembler inlines the
+  depth-appropriate section verbatim into `PROMPT.md`.
+- `tests/worktree.test.ts` (10 tests) + `tests/symbols.test.ts` (19 tests).
+
+### Acceptance gates (verbatim)
+
+```text
+$ bun test tests/worktree.test.ts tests/symbols.test.ts
+ 29 pass
+ 0 fail
+ 131 expect() calls
+Ran 29 tests across 2 files. [449.00ms]
+
+$ bun test tests/scheduler.test.ts tests/db.test.ts tests/rea.test.ts
+ 46 pass
+ 0 fail
+ 195 expect() calls
+Ran 46 tests across 3 files. [148.00ms]
+
+$ bun run typecheck
+$ bunx --bun tsc --noEmit
+TYPECHECK_EXIT:0
+
+$ bun run lint
+$ bunx --bun @biomejs/biome check .
+Checked 28 files in 37ms. No fixes applied.
+Found 14 warnings.   (cognitive-complexity warn-level only: 8 pre-existing
+                       M4 + 6 new in M5 assembler/registry; 0 errors)
+Found 1 info.   (fleet biome.jsonc DEPRECATED notice — untouched)
+LINT_EXIT:0
+```
+
+(Note: bare `bun test` sweeps `.scratch/`/`review/` — named suites only,
+per dispatch.)
+
+### Deviations / decisions worth orchestrator review
+
+1. **`.rea-context/` exclusion resolves the COMMON git dir.** The spec
+   says "excluded via the worktree's `.git/info/exclude`"; empirically a
+   linked worktree's `.git` file points at the per-worktree administrative
+   dir, and `info/exclude` is read ONLY from the common dir (reached via
+   that dir's `commondir` file) — writing under the per-worktree dir is
+   silently ignored (verified by probe: `git check-ignore` reports the
+   common-dir file; visibility test in `tests/worktree.test.ts`).
+   `ensureExclude` therefore appends `.rea-context/` to
+   `<common-dir>/info/exclude` (idempotent). Consequence: the exclusion is
+   repo-wide across all linked worktrees of the target repo — acceptable
+   (the dir name is ours) and strictly stronger for the never-commit rule.
+2. **`getWorktreeDiff` semantics pinned.** `git diff HEAD` covers
+   staged+unstaged vs HEAD, returns "" for a clean worktree. My first test
+   draft committed the change before diffing and correctly got "" — the
+   test now diffs pre-commit (the M6 gate surface). Also: `createWorktree`
+   rejects only LITERAL `..` segments; `join()`-normalized paths never
+   carry one (the test uses a template-literal path).
+3. **`approveCardProposals` flips `in_review→approved` itself** (only when
+   the card is in_review; never invents a status otherwise). Without this,
+   a direct registry promote leaves the card `ready` and M4's
+   `recomputeUnblockedCards` (which keys off card status) never unlocks
+   callers — reproduced live during the stale-cascade test before the fix.
+   M7/M9 should call it from `in_review` as designed.
+4. **Anchor failure is fail-closed at proposal time, never partial.**
+   D23's "computed confidence < agent-claimed when anchors partial" is
+   realized two ways and both are test-pinned: (a) any single unresolvable
+   anchor rejects the whole proposal as `failure_class='code'` (the D23
+   rule — partial coverage never becomes a stored pending proposal);
+   (b) the computed-confidence arithmetic (anchorCoverage × sourceFactor,
+   incl. the 0.9 reflection factor) is pinned directly via
+   `computeConfidence` (0.5×0.9=0.45 etc.). Anchors with no kind leg count
+   as unresolvable (a claim without a verifiable leg is not evidence).
+   `disasm_offset` is validated against the disassembly TEXT length
+   (`0 ≤ off < len`, integer) — a byte-offset interpretation would need a
+   per-line map the dump does not carry; documented in code.
+5. **Signature unification scope (documented limits).** The check compares
+   proposed parameter type tokens positionally against the APPROVED
+   record for the same logical (self-referential constraint). It does NOT
+   yet cross-check call-site argument widths against CALLEE records at
+   every call site (that needs the D24 AST pass): a proposal whose own
+   signature contradicts its own prior approved record fails the
+   obligation; callee-consistency at call sites is M6/M9-drawer territory.
+   Tokenization limits (first type token wins; `*` normalized; names
+   ignored; arity mismatch = contradiction) are documented in
+   `extractParamTypes`.
+6. **Proposal ids.** Default `prop:<card>:<name>:<now>:<rand6>`; tests pass
+   explicit ids for determinism of assertions (never relied on for
+   ordering — proposals are listed by `created_at, id`).
+7. **`runBoardMcpServer` is unexercised by a subprocess test** (handler is
+   unit-tested directly; spawning a stdio server adds flake surface the
+   dispatch's named-suite list does not ask for). The loop mirrors
+   `src/rea/client.ts` framing; wire it from the CLI in M7/M8.
+8. **Skill vendoring.** Adapted, concise, MIT-attributed with pin headers
+   (see Files). EncidXVII playbook shapes are present as STRUCTURE
+   (passes/checklist), not text — no EncidXVII source was available in
+   the repo; if the orchestrator wants verbatim playbook text vendored,
+   point at the source checkout and it can be swapped in.
+9. **Lint:** 6 new warn-level cognitive-complexity findings (assembler
+   `buildPrompt`/`ensureExclude`, registry `proposeSymbol`/
+   `approveCardProposals`/`resolveAnchor`/`extractParamTypes`) — same warn
+   class as the 8 pre-existing M4 warnings; `bun run lint` exits 0. No
+   suppressions added.
+
+M6 handoff notes: `assembleBundle` already lands retry feedback +
+consumed comments (D10/D21) and the `.rea-context/` build is never in
+`git status --porcelain` (M6 gate assertion will pass trivially).
+`task_attempts.failure_class='code'` results from `proposeSymbol` map
+directly onto the M6 rule table (anchor failure ⇒ code). Depth assignment
+remains `seedInitialCards` (M4) — M5 tests drive it via the seeded cards
+rather than reimplementing.
