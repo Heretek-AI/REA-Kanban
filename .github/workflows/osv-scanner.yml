@@ -18,13 +18,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read # PR1 W4 (#59): least-privilege top level; write scopes live on the job below (verified against the pinned reusable's permission needs).
+  actions: read
+  contents: read
+  security-events: write
 
 jobs:
   osv-scan:
     uses: Heretek-AI/.github/.github/workflows/osv-scanner-reusable.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
-    permissions:
-      security-events: write
     with:
       fail-on-vuln: false
       upload-sarif: true

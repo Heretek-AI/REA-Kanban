@@ -2967,3 +2967,17 @@ treated as untrusted):
   pre-existing warn-tier complexity + the pre-existing biome.jsonc
   deprecation diagnostic). Full-repo lint still exits 1 on other
   lanes' mid-edit files.
+
+### PR1 follow-up: revert W4 #59 top-level permission narrowing (startup_failure root cause)
+
+W4 moved write scopes from caller top-level `permissions:` to job-level
+to satisfy Scorecard Token-Permissions. For `workflow_call` reusables
+declaring `permissions: {}`, GitHub requires the CALLER token to already
+carry the scopes — narrowing top-level to `contents: read` starves every
+reusable job and all six workflows startup-failed (zero jobs) on
+`b7134d6`. Reverted the six callers to the fleet-template shape
+(top-level scopes as shipped). Scorecard inline threads on those files
+were resolved against the narrowing; if Scorecard re-flags the restored
+top-level writes on the next run, the correct fix belongs upstream in
+the reusable permission design, not in callers. Coverage/OCR startup
+failures predate this (upstream defects, documented #52/#55/#53-fixed).

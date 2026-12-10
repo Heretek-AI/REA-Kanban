@@ -18,15 +18,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read # PR1 W4 (#59): least-privilege top level; write scopes live on the job below (verified against the pinned reusable's permission needs).
+  contents: read
+  security-events: write
+  id-token: write
+  actions: read
 
 jobs:
   scorecard:
     uses: Heretek-AI/.github/.github/workflows/scorecard.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
-    permissions:
-      security-events: write
-      id-token: write
-      actions: read
     with:
       publish_results: true
       upload_sarif: true
