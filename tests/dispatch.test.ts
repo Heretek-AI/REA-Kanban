@@ -894,3 +894,18 @@ describe("PR1 W2 — mcp-serve spawn (F15)", () => {
     void errText;
   }, 60_000);
 });
+
+// PR1 CR2 follow-up (orchestrator): isRegisteredWorktree must use `-z`
+// porcelain so trailing-space worktree paths register exactly (text
+// mode trims them → false refusal). Real linked worktree probe.
+describe("PR1 CR2 follow-up — registered worktree exact paths", () => {
+  test("trailing-space worktree path registers true; wrong branch false", async () => {
+    const branch = branchNameFor("github.com/x/y.SpaceFn", 1);
+    const wtSpace = join(tmp, "spacewt ");
+    await runGit(["git", "-C", targetRepo, "worktree", "add", "-b", branch, wtSpace, "HEAD"]);
+    expect(await isRegisteredWorktree(targetRepo, wtSpace, branch)).toBe(true);
+    expect(
+      await isRegisteredWorktree(targetRepo, wtSpace, branchNameFor("github.com/x/y.Other", 1)),
+    ).toBe(false);
+  }, 30_000);
+});

@@ -22,7 +22,7 @@ import {
   createWorktree,
   isInsideWorkTree,
   isWorktreeDirty,
-  parseWorktreeList,
+  parseWorktreeListPorcelainZ,
   WorktreeError,
   worktreePathFor,
 } from "../git/worktree";
@@ -375,10 +375,12 @@ export async function isRegisteredWorktree(
   worktreePath: string,
   branchName: string,
 ): Promise<boolean> {
-  const result = await runGitArgv(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
+  // PR1 CR2 follow-up: `-z` preserves exact paths (text mode trims
+  // trailing spaces, causing false refusals on space-suffixed paths).
+  const result = await runGitArgv(["git", "-C", repoPath, "worktree", "list", "--porcelain", "-z"]);
   if (result.exitCode !== 0) return false;
   const wantPath = canonicalPath(worktreePath);
-  return parseWorktreeList(result.stdout).some(
+  return parseWorktreeListPorcelainZ(result.stdout).some(
     (e) => (e.branch ?? null) === branchName && canonicalPath(e.path) === wantPath,
   );
 }

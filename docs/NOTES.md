@@ -2997,3 +2997,12 @@ failures predate this (upstream defects, documented #52/#55/#53-fixed).
   boundary, verbatim paths incl. trailing spaces); prune uses
   `--porcelain -z` before/after. Regression: trailing-space unit test
   + real-format probe.
+
+### PR1 CR2 follow-up: isRegisteredWorktree exact paths (orchestrator)
+
+Dispatch registration check now uses `--porcelain -z` +
+`parseWorktreeListPorcelainZ` (same parser as prune), so
+trailing-space worktree paths register exactly instead of
+false-refusing. Regression: real linked worktree at a
+trailing-space path asserts true (correct branch) / false (wrong
+branch) in tests/dispatch.test.ts.
