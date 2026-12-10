@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "edges": [
+    {
+      "call_site": 4198410,
+      "caller_addr": 4198400,
+      "caller_name": "github.com/yetone/magpie/internal/hash.Hash",
+      "callee_addr": 4198660,
+      "callee_name": "github.com/yetone/magpie/internal/hash.Leaf"
+    },
+    {
+      "call_site": 4198420,
+      "caller_addr": 4198400,
+      "caller_name": "github.com/yetone/magpie/internal/hash.Hash",
+      "callee_addr": 4198860,
+      "callee_name": "fmt.Sprintf"
+    },
+    {
+      "call_site": 4198430,
+      "caller_addr": 4198400,
+      "caller_name": "github.com/yetone/magpie/internal/hash.Hash",
+      "callee_addr": 4199200,
+      "callee_name": "runtime.gopark"
+    }
+  ]
+}

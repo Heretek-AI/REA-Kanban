@@ -1,0 +1,31 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/scorecard.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Scorecard
+
+concurrency:
+  group: scorecard-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 7 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  id-token: write
+  actions: read
+
+jobs:
+  scorecard:
+    uses: Heretek-AI/.github/.github/workflows/scorecard.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    with:
+      publish_results: true
+      upload_sarif: true

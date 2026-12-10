@@ -1,0 +1,30 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/security-scan.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Security Scan
+
+concurrency:
+  group: security-scan-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  security-scan:
+    uses: Heretek-AI/.github/.github/workflows/security-scan.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    with:
+      severity: HIGH,CRITICAL
+      exit_code: "0"
+      upload_sarif: true

@@ -1,0 +1,11 @@
+{
+  "task": "golden-task.json",
+  "prompt": "golden-prompt.md",
+  "bundle_sha256": "fdb51451779a3296ac33efeae3fe3f09b53629d8da10a430e006d9cefbed603d",
+  "expected_name": "hash_HashString",
+  "expected_signature": "uint32_t HashString(char *s)",
+  "expected_confidence": 0.5,
+  "card_id": "lf-golden:s1",
+  "canonical_key": "example.com/golden/hash.HashString",
+  "transcript": "golden-transcript.ndjson"
+}

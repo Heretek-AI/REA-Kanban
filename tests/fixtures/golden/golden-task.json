@@ -1,0 +1,30 @@
+{
+  "approved_callees": [],
+  "bundle_sha256": "fdb51451779a3296ac33efeae3fe3f09b53629d8da10a430e006d9cefbed603d",
+  "canonical_key": "example.com/golden/hash.HashString",
+  "card_id": "lf-golden:s1",
+  "instances": [
+    {
+      "address": "0x401000",
+      "binary_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "decompiled_c": "uint32_t HashString(char *s) { return 0; }",
+      "disassembly": "00401000: push rbp\n00401001: ret\n",
+      "ghidra_name": "main.HashString",
+      "go_symbol": "example.com/golden/hash.HashString",
+      "platform": "linux-amd64",
+      "size_bytes": 0,
+      "strings": ["golden-string"]
+    }
+  ],
+  "logical_function_id": "lf-golden",
+  "output_contract": {
+    "deep_additional_required": [],
+    "evidence_anchor_requirement": "every claim resolves {binary_sha256, address, disasm_offset|string_xref|rtype_va} (D23)",
+    "kind": "stage1_re_report",
+    "report_depth": "full"
+  },
+  "project_id": "p1",
+  "report_depth": "full",
+  "scc_peer_stubs": [],
+  "stage": 1
+}

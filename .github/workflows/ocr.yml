@@ -1,0 +1,67 @@
+name: OpenCodeReview
+
+concurrency:
+  group: >-
+    ${{
+      (
+        github.event_name == 'pull_request'
+        || (
+          github.event_name == 'issue_comment'
+          && github.event.issue.pull_request
+          && github.event.comment.user.type != 'Bot'
+          && (
+            github.event.comment.author_association == 'MEMBER'
+            || github.event.comment.author_association == 'OWNER'
+            || github.event.comment.author_association == 'COLLABORATOR'
+          )
+          && (
+            startsWith(github.event.comment.body, '/open-code-review')
+            || startsWith(github.event.comment.body, '@open-code-review')
+          )
+        )
+      )
+      && format('ocr-{0}', github.event.pull_request.number || github.event.issue.number)
+      || format('noop-{0}', github.run_id)
+    }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment: # zizmor: ignore[dangerous-triggers] manual opt-in trigger; execution gated on MEMBER/OWNER/COLLABORATOR association plus an explicit /open-code-review command prefix (job `if` below, re-checked in ocr-review.yml), least-privilege permissions, no PR-code execution.
+    types: [created]
+
+permissions:
+  # PR1 W4 (#53): ocr-review.yml declares `contents: write` +
+  # `pull-requests: write` at the reusable level; a caller may only
+  # ever narrow, never widen — granting contents: read here made the
+  # reusable invocation invalid. contents:write aligns the contract.
+  contents: write
+  pull-requests: write
+
+jobs:
+  review:
+    # Defense in depth: only PR events or maintainer-authored opt-in comments
+    # invoke the reusable workflow; ocr-review.yml re-checks the same guards
+    # before running any review steps, and concurrency routes anything else
+    # to a throwaway noop group.
+    if: |
+      github.event_name == 'pull_request'
+      || (
+        github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && (
+          github.event.comment.author_association == 'MEMBER'
+          || github.event.comment.author_association == 'OWNER'
+          || github.event.comment.author_association == 'COLLABORATOR'
+        )
+        && (
+          startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review')
+        )
+      )
+    uses: Heretek-AI/.github/.github/workflows/ocr-review.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    secrets:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      OCR_LLM_TOKEN: ${{ secrets.OCR_LLM_TOKEN }}

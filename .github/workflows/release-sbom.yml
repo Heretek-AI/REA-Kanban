@@ -1,0 +1,33 @@
+# OPT-IN caller template -- scripts/sync-fleet.sh does NOT copy this file.
+# To install: copy to .github/workflows/release-sbom.yml, pin `uses:
+# Heretek-AI/.github/...` to the current Heretek-AI/.github main SHA
+# (full 40-hex, never a tag), and follow docs/opt-in-workflows.md.
+
+name: Release SBOM
+
+# Release-only caller: SBOM generation, provenance attestation, and keyless
+# cosign signing run ONLY when a release is published. No pull_request trigger
+# anywhere in this chain — signing identity must never mint per-PR.
+#
+# Signup: copy this file to .github/workflows/release-sbom.yml in a repository
+# (sync-fleet bootstraps hygiene/ocr only; release/secrets callers are opt-in).
+
+on:
+  release:
+    types: [published]
+
+# Mirrors the reusable's release-only needs (see
+# .github/workflows/release-sbom.yml): contents:write attaches the SBOM to the
+# release, id-token:write mints OIDC identity, attestations:write stores it.
+permissions:
+  contents: read # PR1 W4 (#59): least-privilege top level; write scopes live on the job below (verified against the pinned reusable's permission needs).
+
+jobs:
+  release-sbom:
+    uses: Heretek-AI/.github/.github/workflows/release-sbom.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      upload-release-assets: true

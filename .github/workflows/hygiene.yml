@@ -1,0 +1,15 @@
+name: Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    uses: Heretek-AI/.github/.github/workflows/hygiene.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    with:
+      audit_workflows: true

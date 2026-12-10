@@ -1,0 +1,7 @@
+# Repo-specific extensions on top of fleet-managed lefthook.yml
+pre-push:
+  jobs:
+    - name: typecheck-and-test
+      run: bun test tests/db.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/worktree.test.ts tests/symbols.test.ts tests/agents.test.ts tests/gates.test.ts tests/dispatch.test.ts tests/server.test.ts tests/e2e.test.ts tests/oracle.test.ts tests/similarity.test.ts tests/golden.test.ts
+    - name: rea-kanban-typecheck
+      run: bun run typecheck

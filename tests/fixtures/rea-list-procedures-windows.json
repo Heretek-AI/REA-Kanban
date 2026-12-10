@@ -1,0 +1,47 @@
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "content": [{ "type": "text", "text": "{}" }],
+    "structuredContent": {
+      "normalized_result": [
+        {
+          "address": "0x1401000",
+          "value": "main.Hash",
+          "symbol": {
+            "primary": true,
+            "dynamic": false,
+            "external": false,
+            "type": "function",
+            "source": "imported"
+          },
+          "procedure": { "external": false, "thunk": false, "thunk_target": null }
+        },
+        {
+          "address": "0x1401100",
+          "value": "main.Leaf",
+          "symbol": {
+            "primary": true,
+            "dynamic": false,
+            "external": false,
+            "type": "function",
+            "source": "imported"
+          },
+          "procedure": { "external": false, "thunk": false, "thunk_target": null }
+        },
+        {
+          "address": "0x1401200",
+          "value": "fmt.Sprintf",
+          "symbol": {
+            "primary": true,
+            "dynamic": false,
+            "external": false,
+            "type": "function",
+            "source": "imported"
+          },
+          "procedure": { "external": false, "thunk": false, "thunk_target": null }
+        }
+      ]
+    }
+  }
+}

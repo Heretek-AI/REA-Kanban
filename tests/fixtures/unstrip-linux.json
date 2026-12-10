@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "container": "ELF",
+  "arch": "amd64",
+  "pclntab_offset": 63646240,
+  "pclntab_size": 36522650,
+  "text_start": 4198400,
+  "function_count": 4,
+  "functions": [
+    {
+      "address": 4198400,
+      "end": 4198560,
+      "size": 160,
+      "name": "github.com/yetone/magpie/internal/hash.Hash",
+      "file": "internal/hash/hash.go",
+      "start_line": 12,
+      "signature": "(s string) uint64",
+      "signature_source": "reflection"
+    },
+    {
+      "address": 4198660,
+      "end": 4198740,
+      "size": 80,
+      "name": "github.com/yetone/magpie/internal/hash.Leaf",
+      "file": "internal/hash/hash.go",
+      "start_line": 30
+    },
+    {
+      "address": 4198860,
+      "end": 4199100,
+      "size": 240,
+      "name": "fmt.Sprintf",
+      "file": "fmt/print.go",
+      "start_line": 100,
+      "signature": "(format string, a ...any) string",
+      "signature_source": "stdlib",
+      "signature_release": "go1.26.0"
+    },
+    {
+      "address": 4199200,
+      "end": 4199300,
+      "size": 100,
+      "name": "runtime.gopark",
+      "file": "runtime/proc.go",
+      "start_line": 200,
+      "signature": "(unlockf func(uintptr, unsafe.Pointer) bool, lock unsafe.Pointer, reason string, traceFrameBuf uintptr, traceskip int)",
+      "signature_source": "reflection"
+    }
+  ]
+}
