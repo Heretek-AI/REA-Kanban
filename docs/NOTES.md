@@ -2407,3 +2407,5 @@ Fresh verifier REJECTED M10 with two blocking fixes (all other checks PASS, 153/
   (per-worktree package loading cost unmeasured at magpie scale)
   for wins already covered mechanically. Revisit trigger: first
   Stage-2 verifier miss attributable to LLM-guessed callers/types.
+
+<!-- ci retrigger: repo made public; rerun fleet workflows for CodeRabbit -->
