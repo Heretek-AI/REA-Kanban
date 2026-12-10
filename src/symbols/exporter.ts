@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stableStringify } from "../context/assembler";
 import type { ReaDb } from "../db/client";
@@ -18,7 +18,19 @@ import { getProject } from "../db/queries";
  *
  * The Python script is Py2/3-compatible (no f-strings, no pathlib,
  * spec §8.6) and reads an EMBEDDED copy of the symbol table, so it
- * works standalone in a Ghidra scripting context.
+ * works standalone in a Ghidra scripting context. The payload is
+ * base64-embedded (PR1 W1 #11: a `'''` sequence or non-ASCII text in
+ * a summary can never break the generated source), each instance
+ * carries its binary SHA-256 so the script refuses to apply addresses
+ * to a different program (PR1 W1 #13), and names/signatures are
+ * applied through the real Ghidra 12.2 API surface
+ * (`SourceType.IMPORTED`, `ApplyFunctionSignatureCmd` — PR1 W1 #14;
+ * failures are surfaced, never swallowed).
+ *
+ * Publication is all-or-restore (PR1 W1 #15): the full file set is
+ * staged to temp files, then renamed into place; on any failure the
+ * previous contents are restored (or created files removed), so a
+ * failed export never leaves a half-published `rea/` directory.
  */
 
 // ---------------------------------------------------------------------------
@@ -40,6 +52,7 @@ interface ExportSymbolRow {
 interface ExportInstanceRow {
   logical_function_id: string;
   platform: string;
+  binary_sha256: string;
   address: string;
   go_symbol: string | null;
 }
@@ -68,6 +81,7 @@ function exporterCacheFor(reaDb: ReaDb): ExporterCache {
     ),
     instances: db.prepare(
       `SELECT lm.logical_function_id AS logical_function_id, b.platform AS platform,
+              b.sha256 AS binary_sha256,
               fi.address AS address, fi.go_symbol AS go_symbol
        FROM logical_members lm
        JOIN function_instances fi ON fi.binary_id = lm.binary_id AND fi.address = lm.address
@@ -94,7 +108,13 @@ export interface ExportedSymbol {
   confidence: number;
   source: string;
   version: number;
-  instances: Array<{ platform: string; address: string; go_symbol: string | null }>;
+  instances: Array<{
+    platform: string;
+    /** Binary SHA-256 the instance address belongs to (PR1 W1 #13). */
+    binary_sha256: string;
+    address: string;
+    go_symbol: string | null;
+  }>;
 }
 
 export interface ExportResult {
@@ -126,6 +146,7 @@ export function listExportedSymbols(reaDb: ReaDb, projectId: string): ExportedSy
   return rows.map((r) => {
     const insts = (byLogical.get(r.logical_function_id) ?? []).map((i) => ({
       platform: i.platform,
+      binary_sha256: i.binary_sha256,
       address: i.address,
       go_symbol: i.go_symbol,
     }));
@@ -161,6 +182,12 @@ export function renderSymbolsJson(symbols: ExportedSymbol[]): string {
  * Byte-deterministic `rea_symbols.h`: `#pragma once` include guard,
  * forward declarations sorted by canonical key, and a trailing
  * `// 0x<addr>` comment per instance address.
+ *
+ * PR1 W1 #12: the per-instance comments are LINE comments (`//`),
+ * never nested block comments — an outer block comment wrapping
+ * per-instance block comments is invalid C (C block comments do not
+ * nest; the first terminator closes the outer comment and the rest
+ * becomes stray tokens).
  */
 export function renderSymbolsHeader(symbols: ExportedSymbol[]): string {
   const lines: string[] = [
@@ -170,10 +197,12 @@ export function renderSymbolsHeader(symbols: ExportedSymbol[]): string {
   ];
   for (const s of symbols) {
     const sig = s.c_signature.length > 0 ? s.c_signature : `void ${s.canonical_name}(void)`;
-    const instComments = s.instances.map((i) => `/* ${i.platform} ${i.address} */`).join(" ");
     lines.push(
-      `/* ${s.canonical_key} — ${s.canonical_name} (${s.kind}, confidence ${s.confidence.toFixed(2)}) ${instComments} */`,
+      `/* ${s.canonical_key} — ${s.canonical_name} (${s.kind}, confidence ${s.confidence.toFixed(2)}) */`,
     );
+    for (const i of s.instances) {
+      lines.push(`// ${i.platform} ${i.address} binary:${i.binary_sha256}`);
+    }
     lines.push(`${sig};`);
     lines.push("");
   }
@@ -184,21 +213,54 @@ export function renderSymbolsHeader(symbols: ExportedSymbol[]): string {
  * Byte-deterministic `import_symbols_ghidra.py` (Py2/3-compatible):
  * embeds the symbol table (stable JSON), sets names/signatures at
  * runtime. No f-strings, no pathlib (spec §8.6).
+ *
+ * PR1 W1 #11: the payload is base64-encoded UTF-8 JSON, decoded
+ * before `json.loads` — a summary containing `'''` (or any non-ASCII
+ * text) can never terminate/break the generated literal.
+ *
+ * PR1 W1 #13: every instance carries `binary_sha256`; the script
+ * compares `currentProgram.getExecutableSHA256()` against it and
+ * reports (never applies) mismatches — addresses from one binary are
+ * never resolved against another program.
+ *
+ * PR1 W1 #14: real Ghidra 12.2 API surface —
+ * `SourceType.IMPORTED` from `ghidra.program.model.symbol` (a raw
+ * integer `1` is not a `SourceType` and throws), and signatures via
+ * `ApplyFunctionSignatureCmd` with `CParserUtils.parseSignature`
+ * (there is no `Function.setSignature` method). Failures are
+ * reported via `println` and counted — no bare `except: pass`.
  */
 export function renderGhidraImportScript(symbols: ExportedSymbol[]): string {
   const embedded = stableStringify({ schema: "rea-kanban/symbols/v1", symbols });
+  const payloadB64 = Buffer.from(embedded, "utf8").toString("base64");
   const lines: string[] = [
     "# import_symbols_ghidra.py — generated by REA-Kanban (D12).",
     "# Py2/3-compatible on purpose (spec 8.6): no f-strings, no pathlib.",
     "# Applies canonical names/signatures from the embedded symbol table",
     "# (rea-kanban/symbols/v1) to the open Ghidra program.",
+    "# Payload: base64(utf8(json)) — cannot be broken by quotes/non-ASCII.",
+    "import base64",
     "import json",
     "",
-    "SYMBOLS_JSON = r'''__SYMBOLS_JSON__'''",
+    "SYMBOLS_B64 = '__SYMBOLS_B64__'",
+    "",
+    "def _decode_payload():",
+    "    return json.loads(base64.b64decode(SYMBOLS_B64).decode('utf-8'))",
     "",
     "def _apply():",
-    "    data = json.loads(SYMBOLS_JSON)",
+    "    from ghidra.app.cmd.function import ApplyFunctionSignatureCmd",
+    "    from ghidra.app.util.cparser.C import CParserUtils",
+    "    from ghidra.program.model.symbol import SourceType",
+    "    data = _decode_payload()",
     "    fm = currentProgram.getFunctionManager()",
+    "    try:",
+    "        prog_sha = currentProgram.getExecutableSHA256()",
+    "    except Exception as exc:",
+    "        println('import_symbols_ghidra: cannot read program SHA-256: ' + str(exc))",
+    "        prog_sha = None",
+    "    applied = 0",
+    "    skipped = 0",
+    "    failed = 0",
     "    for entry in data.get('symbols', []):",
     "        name = entry.get('canonical_name')",
     "        sig = entry.get('c_signature') or ''",
@@ -206,32 +268,75 @@ export function renderGhidraImportScript(symbols: ExportedSymbol[]): string {
     "            addr = inst.get('address')",
     "            if not addr or not name:",
     "                continue",
+    "            inst_sha = inst.get('binary_sha256')",
+    "            if prog_sha is None or inst_sha != prog_sha:",
+    "                println('import_symbols_ghidra: SKIP ' + str(name) + ' @ ' + str(addr) +",
+    "                        ' (binary digest mismatch: program=' + str(prog_sha) +",
+    "                        ' instance=' + str(inst_sha) + ')')",
+    "                skipped += 1",
+    "                continue",
     "            try:",
     "                a = toAddr(addr)",
-    "            except Exception:",
+    "            except Exception as exc:",
+    "                println('import_symbols_ghidra: FAIL ' + str(name) + ' @ ' + str(addr) +",
+    "                        ': bad address: ' + str(exc))",
+    "                failed += 1",
     "                continue",
     "            fn = fm.getFunctionAt(a)",
     "            if fn is None:",
     "                fn = fm.getFunctionContaining(a)",
     "            if fn is None:",
+    "                println('import_symbols_ghidra: SKIP ' + str(name) + ' @ ' + str(addr) +",
+    "                        ': no function at address')",
+    "                skipped += 1",
     "                continue",
-    "            fn.setName(name, 1)  # SOURCE_IMPORT_GUESS equivalent",
+    "            try:",
+    "                fn.setName(name, SourceType.IMPORTED)",
+    "            except Exception as exc:",
+    "                println('import_symbols_ghidra: FAIL setName ' + str(name) + ' @ ' +",
+    "                        str(addr) + ': ' + str(exc))",
+    "                failed += 1",
+    "                continue",
     "            if sig:",
     "                try:",
-    "                    fn.setSignature(sig)",
-    "                except Exception:",
-    "                    pass",
+    "                    parsed = CParserUtils.parseSignature(None, currentProgram, sig)",
+    "                    cmd = ApplyFunctionSignatureCmd(fn.getEntryPoint(), parsed,",
+    "                                                    SourceType.IMPORTED)",
+    "                    if not cmd.applyTo(currentProgram, monitor):",
+    "                        println('import_symbols_ghidra: FAIL signature ' + str(name) +",
+    "                                ' @ ' + str(addr) + ': ApplyFunctionSignatureCmd refused')",
+    "                        failed += 1",
+    "                        continue",
+    "                except Exception as exc:",
+    "                    println('import_symbols_ghidra: FAIL signature ' + str(name) + ' @ ' +",
+    "                            str(addr) + ': ' + str(exc))",
+    "                    failed += 1",
+    "                    continue",
+    "            applied += 1",
+    "    println('import_symbols_ghidra: applied=' + str(applied) +",
+    "            ' skipped=' + str(skipped) + ' failed=' + str(failed))",
+    "    if failed > 0:",
+    "        raise RuntimeError('import_symbols_ghidra: ' + str(failed) + ' instance(s) failed')",
     "",
     "_apply()",
     "",
   ];
-  return lines.join("\n").replace("__SYMBOLS_JSON__", embedded);
+  return lines.join("\n").replace("__SYMBOLS_B64__", payloadB64);
 }
 
 /**
  * Regenerate the three export files into `<target_repo>/rea/` for a
  * project (D12). Creates `rea/` if absent. Returns per-file digests.
  * Throws on unknown project.
+ *
+ * PR1 W1 #15 (all-or-restore publication): the full set is staged to
+ * temp files inside `rea/` first; only when every temp write
+ * succeeds are the files renamed into place. On ANY failure the
+ * previously published contents are restored (files that did not
+ * exist before are removed), so the directory never holds a partial
+ * new set. Approval recovery needs no special path: exports are
+ * deterministic from the `symbols` table, so re-running
+ * `exportArtifacts` after a failure republishes the correct set.
  */
 export function exportArtifacts(reaDb: ReaDb, projectId: string): ExportResult {
   const project = getProject(reaDb, projectId);
@@ -245,11 +350,60 @@ export function exportArtifacts(reaDb: ReaDb, projectId: string): ExportResult {
     "rea_symbols.h": renderSymbolsHeader(symbols),
     "import_symbols_ghidra.py": renderGhidraImportScript(symbols),
   };
+  const stamp = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  const staged = new Map<string, string>();
+  const backups = new Map<string, string | null>();
+  try {
+    // Stage the full set to temp files first (no live file touched yet).
+    for (const name of EXPORT_FILES) {
+      const tmpPath = join(reaDir, `.${name}.tmp.${stamp}`);
+      writeFileSync(tmpPath, contents[name] as string, "utf8");
+      staged.set(name, tmpPath);
+    }
+    // Snapshot current contents for restore-on-failure.
+    for (const name of EXPORT_FILES) {
+      const live = join(reaDir, name);
+      backups.set(name, existsSync(live) ? readFileSync(live, "utf8") : null);
+    }
+    // Publish all-or-restore: rename every staged file into place.
+    for (const name of EXPORT_FILES) {
+      renameSync(staged.get(name) as string, join(reaDir, name));
+    }
+  } catch (cause) {
+    // Restore previous contents and drop staged temps, then rethrow.
+    // A name with NO snapshot (`backups.has` false — snapshot itself
+    // failed) is never touched: deleting a live file we failed to
+    // snapshot would be data loss, strictly worse than the failure.
+    // A snapshot of `null` means the file did not exist before, so a
+    // partially published new file is removed.
+    for (const name of EXPORT_FILES) {
+      const live = join(reaDir, name);
+      if (backups.has(name)) {
+        const prev = backups.get(name) as string | null;
+        try {
+          if (prev === null) {
+            if (existsSync(live)) rmSync(live, { force: true });
+          } else {
+            writeFileSync(live, prev, "utf8");
+          }
+        } catch {
+          // Best-effort restore; the original error still propagates.
+        }
+      }
+      const tmpPath = staged.get(name);
+      if (tmpPath !== undefined) {
+        try {
+          rmSync(tmpPath, { force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+    throw cause;
+  }
   const digests: Record<string, string> = {};
   for (const name of EXPORT_FILES) {
-    const text = contents[name] as string;
-    writeFileSync(join(reaDir, name), text, "utf8");
-    digests[name] = sha256(text);
+    digests[name] = sha256(contents[name] as string);
   }
   return { reaDir, files: [...EXPORT_FILES], sha256: digests };
 }

@@ -183,9 +183,11 @@ function cacheFor(reaDb: ReaDb): PreparedCache {
          is_external = excluded.is_external,
          is_thunk = excluded.is_thunk,
          size_bytes = excluded.size_bytes,
-         decompiled_c = excluded.decompiled_c,
-         disassembly = excluded.disassembly,
-         strings_json = excluded.strings_json`,
+         -- PR1 #1: an evidence-less re-import must never blank dossier
+         -- evidence captured earlier; non-empty incoming wins.
+         decompiled_c = CASE WHEN excluded.decompiled_c <> '' THEN excluded.decompiled_c ELSE function_instances.decompiled_c END,
+         disassembly = CASE WHEN excluded.disassembly <> '' THEN excluded.disassembly ELSE function_instances.disassembly END,
+         strings_json = CASE WHEN excluded.strings_json <> '[]' THEN excluded.strings_json ELSE function_instances.strings_json END`,
     ),
     upsertLogicalFunction: db.prepare(
       `INSERT INTO logical_functions
@@ -609,6 +611,7 @@ interface SchedulerCache {
   listInstances: ReturnType<ReaDb["db"]["prepare"]>;
   listCallEdges: ReturnType<ReaDb["db"]["prepare"]>;
   listApprovedLogicalIds: ReturnType<ReaDb["db"]["prepare"]>;
+  getSymbolByLogical: ReturnType<ReaDb["db"]["prepare"]>;
   listCards: ReturnType<ReaDb["db"]["prepare"]>;
   updateLogicalWave: ReturnType<ReaDb["db"]["prepare"]>;
   updateCardStatus: ReturnType<ReaDb["db"]["prepare"]>;
@@ -643,6 +646,9 @@ function schedulerCacheFor(reaDb: ReaDb): SchedulerCache {
     listApprovedLogicalIds: db.prepare(
       `SELECT DISTINCT logical_function_id FROM symbols
        WHERE project_id = ? AND source = 'prepass' AND confidence >= 1.0`,
+    ),
+    getSymbolByLogical: db.prepare(
+      "SELECT * FROM symbols WHERE project_id = ? AND logical_function_id = ? AND kind = 'function'",
     ),
     listCards: db.prepare(
       "SELECT id, project_id, logical_function_id, stage, status, infra_retry_count FROM cards WHERE project_id = ? ORDER BY logical_function_id, stage",
@@ -747,6 +753,23 @@ export function updateCardStatusWithNote(
   updatedAt: string,
 ): void {
   schedulerCacheFor(reaDb).updateCardStatusWithNote.run(status, reviewerNote, updatedAt, cardId);
+}
+
+/**
+ * The function symbol row for one logical (PR1 #18 snapshot source), or
+ * `null` when none/cardless. Append-only scheduler block.
+ */
+export function getSymbolByLogical(
+  reaDb: ReaDb,
+  projectId: string,
+  logicalFunctionId: string,
+): SymbolRow | null {
+  return (
+    (schedulerCacheFor(reaDb).getSymbolByLogical.get(
+      projectId,
+      logicalFunctionId,
+    ) as SymbolRow | null) ?? null
+  );
 }
 
 /** Count `in_progress` cards of a project (the D10 concurrency guard input). */

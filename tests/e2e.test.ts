@@ -269,7 +269,12 @@ async function approveViaRegistry(cardId: string): Promise<void> {
   if (card.branch_name !== null) {
     await mergeWorktreeBranch(targetRepo, card.branch_name);
   }
-  approveCardProposals(reaDb, cardId, { now: TS });
+  // PR1 W1 #6: e2e leaves have no approved callees, so the signature
+  // obligation is indeterminate (unknown) by design — recorded override.
+  approveCardProposals(reaDb, cardId, {
+    now: TS,
+    overrideReason: "e2e fixture: no approved callee constraints",
+  });
   // The registry's exporter writes `rea/` into the target tree as
   // untracked files; a real operator commits them (the server
   // handler surfaces the same state). Commit them here so the NEXT
@@ -526,6 +531,9 @@ describe("M10 E2E — collision (D23 conflict)", () => {
         kind: "function",
         proposedName: "leaf_Alpha",
         cSignature: "int leaf_Alpha(void)",
+        // PR1 W1 #1: complete-report gate (summary) runs before the
+        // name-conflict check this scenario asserts.
+        summary: "e2e collision fixture proposal",
         evidence: {
           anchors: [
             { binary_sha256: betaInstance.sha, address: betaInstance.address, disasm_offset: 0 },
@@ -585,6 +593,8 @@ describe("M10 E2E — rename cascade (D13)", () => {
         kind: "function",
         proposedName: "leaf_AlphaRenamed",
         cSignature: "int leaf_AlphaRenamed(void)",
+        // PR1 W1 #1: complete-report gate (summary).
+        summary: "e2e rename fixture proposal",
         evidence: {
           anchors: [
             { binary_sha256: alphaInstance.sha, address: alphaInstance.address, disasm_offset: 0 },
@@ -595,7 +605,11 @@ describe("M10 E2E — rename cascade (D13)", () => {
     );
     expect(renamed.ok).toBe(true);
 
-    const summary = approveCardProposals(reaDb, alphaS1, { now: TS });
+    // PR1 W1 #6: Alpha has no approved callees → indeterminate signature.
+    const summary = approveCardProposals(reaDb, alphaS1, {
+      now: TS,
+      overrideReason: "e2e fixture: no approved callee constraints",
+    });
     expect(summary.promoted[0]?.canonicalName).toBe("leaf_AlphaRenamed");
     expect(summary.promoted[0]?.version).toBe(2);
     // Caller (approved, calls Alpha) cascaded to stale (D13).
@@ -614,6 +628,9 @@ describe("M10 E2E — anchor-failure proposal rejected as code (D23)", () => {
         kind: "function",
         proposedName: "betaBadAnchor",
         cSignature: "int betaBadAnchor(void)",
+        // PR1 W1 #1: Stage-1 proposals must carry a summary (the
+        // complete-report gate runs before anchor resolution).
+        summary: "e2e anchor-failure fixture proposal",
         evidence: {
           anchors: [{ binary_sha256: "ff".repeat(32), address: "0xdeadbeef", disasm_offset: 0 }],
         },

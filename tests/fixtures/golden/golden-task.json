@@ -1,6 +1,6 @@
 {
   "approved_callees": [],
-  "bundle_sha256": "7add4ddac89857079a3e54b2acb71ed886e5f1f3a928a364051e1558273f07ad",
+  "bundle_sha256": "fdb51451779a3296ac33efeae3fe3f09b53629d8da10a430e006d9cefbed603d",
   "canonical_key": "example.com/golden/hash.HashString",
   "card_id": "lf-golden:s1",
   "instances": [

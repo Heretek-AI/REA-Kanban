@@ -8,7 +8,9 @@ import { join, resolve, sep } from "node:path";
  * Every git invocation is an argv-array spawn (`Bun.spawn(["git", …])`) —
  * no shell strings anywhere (spec §2 hard rule). Worktrees live under
  * `<dataDir>/worktrees/<cardId>/` outside the target repo (D17) and are
- * registered against it; one branch per card: `rea/fn-<slug>-s<stage>`.
+ * registered against it; one branch per card:
+ * `rea/fn-<slug>-<hash8(symbol)>-s<stage>` (digest keeps `pkg.Foo` /
+ * `pkg.foo` distinct — PR1#5).
  *
  * Failure discipline:
  * - {@link mergeWorktreeBranch} never force-merges; conflict/dirty tree
@@ -91,15 +93,18 @@ export function slugifySymbol(symbol: string): string {
 }
 
 /**
- * Card branch name `rea/fn-<slug>-s<stage>` (D7). The Go symbol here is
- * the logical's canonical key (or display name fallback) — never raw
- * interpolated into a shell string (spec §8.5).
+ * Card branch name `rea/fn-<slug>-<hash8>-s<stage>` (D7 + PR1#5). The
+ * slug alone collides for `pkg.Foo` vs `pkg.foo` (both slugify to
+ * `pkg-foo`), so EVERY branch carries a stable 8-hex sha256 digest of
+ * the original symbol. The Go symbol here is the logical's canonical
+ * key (or display name fallback) — never raw interpolated into a
+ * shell string (spec §8.5).
  */
 export function branchNameFor(symbol: string, stage: number): string {
   if (stage !== 1 && stage !== 2) {
     throw new WorktreeError("bad_stage", `stage must be 1 or 2, got ${stage}`);
   }
-  return `rea/fn-${slugifySymbol(symbol)}-s${stage}`;
+  return `rea/fn-${slugifySymbol(symbol)}-${shortHash(symbol)}-s${stage}`;
 }
 
 /** Default worktree path for a card: `<dataDir>/worktrees/<cardId>`. */
@@ -232,10 +237,13 @@ export async function createWorktree(
 // ---------------------------------------------------------------------------
 
 /**
- * Combined staged+unstaged diff text of a worktree (never shell
- * quoting): `git diff HEAD` in the worktree covers both. Returns ""
- * for a clean worktree. Validates work-tree membership first (a
- * linked worktree's `.git` is a file — membership comes from git).
+ * Combined staged+unstaged TRACKED diff text of a worktree (never
+ * shell quoting): `git diff HEAD` covers staged+unstaged tracked
+ * changes. Untracked files are APPENDED as additions (PR1#6) via
+ * `git status --porcelain` + `git diff --no-index /dev/null <file>`
+ * per file — the index is never mutated. Returns "" for a clean
+ * worktree. Validates work-tree membership first (a linked
+ * worktree's `.git` is a file — membership comes from git).
  */
 export async function getWorktreeDiff(worktreePath: string): Promise<string> {
   assertNoParentTraversal(worktreePath, "worktreePath");
@@ -245,7 +253,50 @@ export async function getWorktreeDiff(worktreePath: string): Promise<string> {
   const argv = ["git", "-C", worktreePath, "diff", "HEAD"];
   const result = await runGit(argv);
   if (result.exitCode !== 0) throw gitError(argv, result);
-  return result.stdout;
+  const parts: string[] = [];
+  if (result.stdout.length > 0) parts.push(result.stdout);
+
+  const statusArgv = ["git", "-C", worktreePath, "status", "--porcelain"];
+  const status = await runGit(statusArgv);
+  if (status.exitCode !== 0) throw gitError(statusArgv, status);
+  for (const line of status.stdout.split("\n")) {
+    if (!line.startsWith("?? ")) continue;
+    const rel = line
+      .slice(3)
+      .trim()
+      .replace(/^"(.*)"$/, "$1");
+    if (rel.length === 0) continue;
+    // Untracked directories: expand to the files git would report.
+    const abs = join(worktreePath, rel);
+    const files =
+      existsSync(abs) && rel.endsWith("/") ? await listUntrackedFiles(worktreePath, rel) : [rel];
+    for (const f of files) {
+      const diffArgv = ["git", "-C", worktreePath, "diff", "--no-index", "--", "/dev/null", f];
+      const d = await runGit(diffArgv);
+      // `git diff --no-index` exits 1 when differences exist — normal here.
+      if (d.exitCode !== 0 && d.exitCode !== 1) throw gitError(diffArgv, d);
+      if (d.stdout.length > 0) parts.push(d.stdout);
+    }
+  }
+  return parts.join("");
+}
+
+/** List untracked files under one untracked directory (porcelain -uall scoped). */
+async function listUntrackedFiles(worktreePath: string, dirRel: string): Promise<string[]> {
+  const argv = ["git", "-C", worktreePath, "status", "--porcelain", "-uall", "--", dirRel];
+  const result = await runGit(argv);
+  if (result.exitCode !== 0) throw gitError(argv, result);
+  const files: string[] = [];
+  for (const line of result.stdout.split("\n")) {
+    if (line.startsWith("?? ")) {
+      const rel = line
+        .slice(3)
+        .trim()
+        .replace(/^"(.*)"$/, "$1");
+      if (rel.length > 0) files.push(rel);
+    }
+  }
+  return files.sort();
 }
 
 /** True when the worktree has any uncommitted change (staged or not). */
@@ -435,8 +486,10 @@ export function parseWorktreeList(porcelain: string): WorktreeListEntry[] {
 
 /**
  * Prune orphan worktree registrations (directories deleted out from
- * under git) via `git worktree prune`. Returns the pruned paths git
- * reported (expired registrations), sorted.
+ * under git) via `git worktree prune`. Returns the paths that
+ * DISAPPEARED from `git worktree list --porcelain` across the prune
+ * (before/after comparison, PR1#7 — never parses prune's own
+ * human-readable stdout), sorted.
  */
 export async function pruneOrphanWorktrees(repoPath: string): Promise<string[]> {
   assertNoParentTraversal(repoPath, "repoPath");
@@ -446,12 +499,11 @@ export async function pruneOrphanWorktrees(repoPath: string): Promise<string[]> 
 
   const prune = await runGit(["git", "-C", repoPath, "worktree", "prune", "-v"]);
   if (prune.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "prune"], prune);
-  const pruned: string[] = [];
-  for (const line of prune.stdout.split("\n")) {
-    const m = /^Pruning (.+?) .*$/.exec(line.trim());
-    if (m?.[1] !== undefined && known.has(m[1])) pruned.push(m[1]);
-  }
-  return pruned.sort();
+
+  const after = await runGit(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
+  if (after.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "list"], after);
+  const remaining = new Set(parseWorktreeList(after.stdout).map((e) => e.path));
+  return [...known].filter((p) => !remaining.has(p)).sort();
 }
 
 /**

@@ -32,7 +32,11 @@ on:
     types: [created]
 
 permissions:
-  contents: read
+  # PR1 W4 (#53): ocr-review.yml declares `contents: write` +
+  # `pull-requests: write` at the reusable level; a caller may only
+  # ever narrow, never widen — granting contents: read here made the
+  # reusable invocation invalid. contents:write aligns the contract.
+  contents: write
   pull-requests: write
 
 jobs:

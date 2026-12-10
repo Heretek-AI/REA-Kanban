@@ -309,7 +309,9 @@ describe("StubRunner end-to-end", () => {
     const row = pending[0] as NonNullable<(typeof pending)[number]>;
     expect(row.proposed_name).toBe("y_Fn");
     expect(row.c_signature).toContain("yFn");
-    expect(row.confidence).toBe(1);
+    // PR1 W1 #7: stub anchors are disasm_offset-only ("guess" kind) →
+    // confidence capped at GUESS_SOURCE_FACTOR (0.5), never 1.0.
+    expect(row.confidence).toBe(0.5);
     // Anchors in the stored evidence resolve (2 instances).
     const evidence = JSON.parse(row.evidence_json) as { anchors: Array<Record<string, unknown>> };
     expect(evidence.anchors.length).toBe(2);
@@ -385,8 +387,12 @@ describe("StubRunner end-to-end", () => {
     expect(rel.length).toBeGreaterThan(0);
     const body1 = readFileSync(join(worktreePath, rel), "utf8");
     expect(body1).toContain("rea-kanban stub");
-    // Second run: byte-identical file.
+    // (#58) Second run must RECREATE the deleted artifact (not merely
+    // leave the first file in place) with byte-identical content.
+    rmSync(join(worktreePath, rel), { force: true });
+    expect(existsSync(join(worktreePath, rel))).toBe(false);
     await collect(stub, { prompt: "p", cwd: worktreePath });
+    expect(existsSync(join(worktreePath, rel))).toBe(true);
     const body2 = readFileSync(join(worktreePath, rel), "utf8");
     expect(body2).toBe(body1);
   }, 30_000);

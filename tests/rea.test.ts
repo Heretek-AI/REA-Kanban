@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, PREPASS_PINS } from "../src/config";
+import { type loadConfig, PREPASS_PINS, reaConfigSchema } from "../src/config";
 import { openDatabase, type ReaDb } from "../src/db/client";
 import {
   getLogicalByKey,
@@ -13,8 +13,10 @@ import {
 import { reaExecEnvEntries, reaMcpArgv, reaRunArgv } from "../src/rea/client";
 import {
   canonicalKeyFor,
+  fetchDossierEvidence,
   importBinary,
   isAutoResolvable,
+  joinStringsByAddress,
   logicalIdFor,
   needsCards,
   normalizeReaRecord,
@@ -27,6 +29,8 @@ import {
   fingerprintBinary,
   normalizeUnstripDocument,
   parseUnstripInfo,
+  sha256OfFile,
+  verifyUnstripBin,
 } from "../src/rea/prepass";
 import {
   inventoryRecordSchema,
@@ -59,10 +63,14 @@ let reaDb: ReaDb;
 let dbDir: string;
 let binaryPath: string;
 let binaryPathWin: string;
+// PR1 #29: validated config is built INSIDE beforeEach from explicit
+// defaults (hermetic — never reads a cwd config at module registration).
+let config: ReturnType<typeof loadConfig>;
 
 beforeEach(() => {
   dbDir = mkdtempSync(join(tmpdir(), "rea-kanban-m3-"));
   reaDb = openDatabase(join(dbDir, "board.db"));
+  config = reaConfigSchema.parse({});
   binaryPath = join(dbDir, "fixture-linux.bin");
   binaryPathWin = join(dbDir, "fixture-win.bin");
   writeFileSync(binaryPath, "fixture-linux-bytes");
@@ -211,7 +219,7 @@ describe("pre-pass classification (D22, spike D-b census)", () => {
 });
 
 describe("pure merge (D5/D6/D22)", () => {
-  test("canonical keys: Go symbol wins; FUN_/external never guess-merge", () => {
+  test("canonical keys: Go symbol wins; REA-name-only never guess-merges (PR1 #3)", () => {
     const rea: ReaInstance = {
       address: "0x401000",
       name: "main.Hash",
@@ -222,7 +230,12 @@ describe("pure merge (D5/D6/D22)", () => {
     expect(canonicalKeyFor("b1", rea, "github.com/yetone/magpie/internal/hash.Hash")).toBe(
       "github.com/yetone/magpie/internal/hash.Hash",
     );
-    expect(canonicalKeyFor("b1", rea, null)).toBe("main.Hash");
+    // PR1 #3: without a proven Go symbol the REA name is display-only —
+    // the key is the per-binary instance key, never the shared name.
+    expect(canonicalKeyFor("b1", rea, null)).toBe("instance:b1:0x401000");
+    expect(canonicalKeyFor("b1", rea, null)).not.toBe(
+      canonicalKeyFor("b2", { ...rea, address: "0x1401000" }, null),
+    );
     const fun: ReaInstance = { ...rea, name: "FUN_00401000" };
     expect(canonicalKeyFor("b1", fun, null)).toBe("instance:b1:0x401000");
     expect(canonicalKeyFor("b1", fun, null)).not.toBe(
@@ -234,15 +247,16 @@ describe("pure merge (D5/D6/D22)", () => {
     const rea = reaRecordsFromFixture("rea-list-procedures-linux.json");
     const prepass = prepassFunctionsFromFixture();
     const edges = prepassEdgesFromFixture();
-    // Fixture addresses differ (REA 0x401000 vs unstrip decimal) — align by
-    // rewriting REA addresses to the unstrip VAs for the join test.
+    // PR1 #30: align REA addresses to the TRUE unstrip VAs (decimal
+    // 4198400/4198660/4198860/4199200 = 0x401000/0x401104/0x4011cc/0x401320;
+    // the old fixture used 0x4010a4 for Leaf, silently hiding the join).
     const aligned: ReaInstance[] = rea.map((r, i) => {
-      const va = [0x401000, 0x4010a4, 0x4011cc, 0x401320][i];
+      const va = [0x401000, 0x401104, 0x4011cc, 0x401320][i];
       return va === undefined
         ? r
         : { ...r, address: `0x${va.toString(16)}`, isExternalPseudo: false };
     });
-    const plan = planBinaryMerge("b-linux", aligned, prepass, edges);
+    const plan = planBinaryMerge("p1", "b-linux", aligned, prepass, edges);
     const byKey = new Map(plan.logicals.map((l) => [l.canonicalKey, l]));
 
     const stdlib = byKey.get("fmt.Sprintf");
@@ -258,14 +272,19 @@ describe("pure merge (D5/D6/D22)", () => {
     expect(runtime?.origin).toBe("runtime");
     expect(runtime && isAutoResolvable(runtime)).toBe(true);
 
+    // PR1 #30: prepass Leaf OWNS the REA main.Leaf member — one logical
+    // under the Go key, and NO duplicate name-keyed main.Leaf logical.
+    const leaf = byKey.get(`${MAIN_MODULE}/internal/hash.Leaf`);
+    expect(leaf?.origin).toBe("own");
+    expect(leaf?.members).toEqual([{ binaryId: "b-linux", address: "0x401104" }]);
+    expect(byKey.has("main.Leaf")).toBe(false);
+
     // Hash→Leaf internal edge joins on known instance addresses.
     expect(plan.edges.length).toBe(3);
   });
 });
 
 describe("importBinary end-to-end (offline overrides)", () => {
-  const config = loadConfig(dbDir);
-
   async function importLinux() {
     const rea = reaRecordsFromFixture("rea-list-procedures-linux.json").map((r) => ({
       address: r.address,
@@ -279,8 +298,8 @@ describe("importBinary end-to-end (offline overrides)", () => {
       },
       procedure: { external: r.isExternal, thunk: r.isThunk, thunk_target: null },
     }));
-    // Align REA addresses with unstrip VAs so the pure join links them.
-    const vas = ["0x401000", "0x4010a4", "0x4011cc", "0x401320"];
+    // Align REA addresses with TRUE unstrip VAs (PR1 #30: 4198660 = 0x401104).
+    const vas = ["0x401000", "0x401104", "0x4011cc", "0x401320"];
     rea.forEach((row, i) => {
       const va = vas[i];
       if (va !== undefined && !row.address.startsWith("EXTERNAL")) {
@@ -346,10 +365,17 @@ describe("importBinary end-to-end (offline overrides)", () => {
       procedure: { external: false, thunk: false, thunk_target: null },
     }));
     // Windows unstrip VAs: shift the linux fixture by the PE image delta.
+    // PR1 #30: ALSO align the Windows REA rows to the shifted VAs so the
+    // Leaf join is proven on Windows too (fixture REA addrs are spaced
+    // 0x100 apart and would otherwise miss the shifted unstrip VAs).
     const winPrepass = prepassFunctionsFromFixture().map((f) => ({
       ...f,
       address: f.address + (0x1400000 - 0x400000),
     }));
+    reaWin.forEach((row, i) => {
+      const va = winPrepass[i]?.address;
+      if (va !== undefined) row.address = `0x${va.toString(16)}`;
+    });
     await importBinary(reaDb, config, "p1", binaryPathWin, "windows-amd64", {
       prepassOverride: { functions: winPrepass, edges: [], mainModule: MAIN_MODULE },
       reaOverride: {
@@ -367,6 +393,11 @@ describe("importBinary end-to-end (offline overrides)", () => {
     expect(merged).not.toBeNull();
     expect(merged?.member_count).toBe(2);
     expect(getLogicalByKey(reaDb, "p1", "main.Hash")).toBeNull();
+    // PR1 #30: Windows Leaf join — prepass owns the REA Leaf member on
+    // both platforms; no duplicate instance-keyed Leaf logicals.
+    const leaf = getLogicalWithMembers(reaDb, "p1", `${MAIN_MODULE}/internal/hash.Leaf`);
+    expect(leaf?.member_count).toBe(2);
+    expect(getLogicalByKey(reaDb, "p1", "main.Leaf")).toBeNull();
   });
 
   test("re-import is idempotent: identical row counts", async () => {
@@ -377,9 +408,11 @@ describe("importBinary end-to-end (offline overrides)", () => {
     expect(afterSecond).toEqual(afterFirst);
     expect(second.instances).toBe(first.instances);
     expect(second.autoResolved).toBe(first.autoResolved);
-    // seedCards seam is itself idempotent (own logicals: Hash, Leaf,
-    // and the REA-only main.Hash row = 3 logicals × 2 stages already seeded).
-    expect(seedCards(reaDb, "p1", config)).toBe(3);
+    // seedCards seam is itself idempotent (own logicals: Hash, Leaf =
+    // 2 logicals × 2 stages. PR1 #30: the aligned fixture no longer
+    // spawns a phantom REA-only main.Hash instance logical; PR1 #3
+    // keeps any such row instance-keyed and unmerged.)
+    expect(seedCards(reaDb, "p1", config)).toBe(2);
     expect(counts().cards).toBe(afterFirst.cards);
   });
 });
@@ -409,10 +442,183 @@ describe("client argv construction (no shell strings)", () => {
     expect(argv).toContain("1000:1000");
   });
 
-  test("logical ids are deterministic", () => {
+  test("logical ids are deterministic and project-scoped (PR1 #5)", () => {
     // M10 fix: ids are path-safe slugs (the raw-key form broke
     // worktreePathFor for every slashed Go symbol — see importer).
-    expect(logicalIdFor("fmt.Sprintf")).toBe("lf:fmt-sprintf-45ab4b9d");
+    // PR1 #5: project-scoped segment — same key, different project →
+    // different id (no cross-project PK collision); within a project
+    // the id is stable across platforms.
+    expect(logicalIdFor("p1", "fmt.Sprintf")).toBe("lf:p1-f64551fc:fmt-sprintf-45ab4b9d");
+    expect(logicalIdFor("p2", "fmt.Sprintf")).not.toBe(logicalIdFor("p1", "fmt.Sprintf"));
+    expect(logicalIdFor("p1", "fmt.Sprintf")).toBe(logicalIdFor("p1", "fmt.Sprintf"));
     expect(getProject(reaDb, "p1")?.name).toBe("fixture");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR1 fix W3 regressions (importer / prepass / config cluster)
+// ---------------------------------------------------------------------------
+
+describe("PR1 W3 — evidence at import (#1)", () => {
+  test("offline evidence fixture lands on instances; evidence-less re-import preserves it", async () => {
+    const evidence = new Map([
+      [
+        "0x401000",
+        {
+          decompiledC: "uint64 Hash(s) { return leaf(s); }",
+          disassembly: "401000: push rbp",
+          stringsJson: '["seed"]',
+        },
+      ],
+    ]);
+    const base = {
+      prepassOverride: {
+        functions: prepassFunctionsFromFixture(),
+        edges: prepassEdgesFromFixture(),
+        mainModule: MAIN_MODULE,
+      },
+      reaOverride: {
+        procedures: reaRecordsFromFixture("rea-list-procedures-linux.json").map((r) => ({
+          address: r.address,
+          value: r.name,
+          symbol: {
+            primary: true,
+            dynamic: false,
+            external: r.isExternal,
+            type: "function",
+            source: "imported",
+          },
+          procedure: { external: r.isExternal, thunk: r.isThunk, thunk_target: null },
+        })),
+        imageBase: "0x400000",
+        procedureCount: 5,
+        stringCount: 0,
+      },
+    };
+    await importBinary(reaDb, config, "p1", binaryPath, "linux-amd64", {
+      ...base,
+      reaOverride: { ...base.reaOverride, evidenceByAddress: evidence },
+    });
+    const row1 = reaDb.db
+      .prepare(
+        "SELECT decompiled_c, disassembly, strings_json FROM function_instances WHERE address = '0x401000'",
+      )
+      .get() as { decompiled_c: string; disassembly: string; strings_json: string };
+    expect(row1.decompiled_c).toContain("Hash(s)");
+    expect(row1.disassembly).toContain("push rbp");
+    expect(row1.strings_json).toBe('["seed"]');
+
+    // Re-import with NO evidence fixture: stored evidence must survive.
+    await importBinary(reaDb, config, "p1", binaryPath, "linux-amd64", base);
+    const row2 = reaDb.db
+      .prepare(
+        "SELECT decompiled_c, disassembly, strings_json FROM function_instances WHERE address = '0x401000'",
+      )
+      .get() as { decompiled_c: string; disassembly: string; strings_json: string };
+    expect(row2).toEqual(row1);
+  });
+
+  test("joinStringsByAddress groups + sorts per address", () => {
+    const joined = joinStringsByAddress([
+      { address: "0x401000", value: "b" },
+      { address: "0X401000", value: "a" },
+      { address: "0x401000", value: "a" },
+      { address: "0x402000", value: "z" },
+    ]);
+    expect(joined.get("0x401000")).toBe('["a","b"]');
+    expect(joined.get("0x402000")).toBe('["z"]');
+  });
+
+  test("fetchDossierEvidence maps complete dossiers; per-function failure recorded, batch continues", async () => {
+    const fakeClient = {
+      callTool: async (_name: string, args: Record<string, unknown>) => {
+        if (args.procedure === "0xbad000") throw new Error("boom");
+        return {
+          normalized_result: {
+            procedure: { address: args.procedure, name: "f" },
+            pseudocode: "int f(void) { return 1; }",
+            assembly: ["401000: ret"],
+          },
+        };
+      },
+    };
+    const progress: Array<[number, number]> = [];
+    const { evidence, report } = await fetchDossierEvidence(
+      fakeClient as never,
+      ["0x401000", "0xbad000"],
+      { onProgress: (done, total) => progress.push([done, total]) },
+    );
+    expect(evidence.get("0x401000")?.decompiledC).toContain("return 1");
+    expect(evidence.get("0x401000")?.disassembly).toBe("401000: ret");
+    expect(report.fetched).toBe(1);
+    expect(report.failures).toEqual([{ address: "0xbad000", error: "boom" }]);
+    expect(progress).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
+  });
+});
+
+describe("PR1 W3 — binary slot integrity (#4)", () => {
+  test("different-bytes re-import into occupied (project, platform) rejects typed error", async () => {
+    const mk = (bytes: string) => {
+      const p = join(dbDir, `slot-${bytes}.bin`);
+      writeFileSync(p, bytes);
+      return p;
+    };
+    const overrides = () => ({
+      prepassOverride: {
+        functions: prepassFunctionsFromFixture(),
+        edges: prepassEdgesFromFixture(),
+        mainModule: MAIN_MODULE,
+      },
+      reaOverride: {
+        procedures: reaRecordsFromFixture("rea-list-procedures-linux.json").map((r) => ({
+          address: r.address,
+          value: r.name,
+          symbol: {
+            primary: true,
+            dynamic: false,
+            external: r.isExternal,
+            type: "function",
+            source: "imported",
+          },
+          procedure: { external: r.isExternal, thunk: r.isThunk, thunk_target: null },
+        })),
+        imageBase: "0x400000",
+        procedureCount: 5,
+        stringCount: 0,
+      },
+    });
+    await importBinary(reaDb, config, "p1", mk("original-bytes"), "linux-amd64", overrides());
+    // Identical bytes = idempotent OK.
+    await importBinary(reaDb, config, "p1", mk("original-bytes"), "linux-amd64", overrides());
+    // Different bytes under the same slot = typed reject (no silent merge).
+    await expect(
+      importBinary(reaDb, config, "p1", mk("tampered-bytes"), "linux-amd64", overrides()),
+    ).rejects.toThrow(/sha256 mismatch.*linux-amd64/);
+  });
+});
+
+describe("PR1 W3 — prepass pin + boundary (#8/#10) + config (#11)", () => {
+  test("verifyUnstripBin rejects a non-pin file on EVERY path (env-style path)", () => {
+    const fakeBin = join(dbDir, "unstrip-fake");
+    writeFileSync(fakeBin, "#!/bin/sh\necho fake\n");
+    expect(sha256OfFile(fakeBin)).not.toBe(PREPASS_PINS.unstrip.binarySha256);
+    expect(() => verifyUnstripBin(fakeBin)).toThrow(/checksum mismatch/);
+    expect(() => verifyUnstripBin("definitely-not-on-path-xyz")).toThrow(/not resolvable/);
+  });
+
+  test("mainModule boundary: sibling module app.extra is NOT own (PR1 #10)", () => {
+    expect(classifyOrigin("app.extra.Run", "app")).toBe("vendor");
+    expect(classifyOrigin("app.Run", "app")).toBe("own");
+    expect(classifyOrigin("app/sub.Run", "app")).toBe("own");
+    expect(classifyOrigin("app", "app")).toBe("own");
+  });
+
+  test('config rejects prepassTool "goresym" until an adapter exists (PR1 #11)', () => {
+    expect(() => reaConfigSchema.parse({ prepassTool: "goresym" })).toThrow(/goresym/);
+    expect(reaConfigSchema.parse({}).prepassTool).toBe("unstrip");
+    expect(PREPASS_PINS.goresym.binarySha256).toMatch(/^[0-9a-f]{64}$/);
   });
 });

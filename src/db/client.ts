@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /**
  * REA-Kanban SQLite layer (spec §6.2 / §7 M2).
@@ -191,6 +191,12 @@ const SCHEMA_SQL = readFileSync(join(import.meta.dir, "schema.sql"), "utf8");
  * same file: every statement is `IF NOT EXISTS`.
  */
 export function openDatabase(dbPath: string): ReaDb {
+  // bun:sqlite cannot create a missing parent directory (PR1 #28) — the
+  // CLI/server pass `<dataDir>/board.db`; a fresh data dir must just work.
+  // `:memory:` has no parent directory to create.
+  if (dbPath !== ":memory:") {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
   const db = new Database(dbPath);
   db.run("PRAGMA journal_mode=WAL;");
   db.run("PRAGMA foreign_keys=ON;");

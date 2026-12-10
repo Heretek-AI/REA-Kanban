@@ -25,31 +25,59 @@ import { exportArtifacts } from "./exporter";
  *    resolve against the stored dump (binary row by sha256; instance
  *    row by address; offset within the disassembly length; string
  *    present in `strings_json`; `rtype_va` present in the instance's
- *    strings/disassembly). Unresolvable → proposal REJECTED as
+ *    strings/disassembly) AND the resolved `(binary, address)` must be
+ *    a member of the propose card's OWN logical (`logical_members`) —
+ *    an anchor citing a different logical's address never resolves for
+ *    this card. Unresolvable → proposal REJECTED as
  *    `failure_class='code'` (`{ok:false, code:'unresolvable_anchor'}`),
  *    NOT stored as pending.
- * 2. **Computed confidence** = anchorCoverage × sourceFactor, clamped
- *    [0,1]. Source factors are the prepass-calibrated constants:
- *    exact-anchor 1.0, reflection 0.9 — agent proposals are
- *    anchor-backed by construction, so their documented factor is
- *    `AGENT_SOURCE_FACTOR = 1.0` multiplied by partial-anchor coverage
- *    (anchors that resolve / anchors total). The agent's own number is
- *    advisory only and never stored as the computed value.
- * 3. **Signature unification** — proposed `c_signature` parameter
- *    types are extracted (regex/split; see limits below) and compared
- *    against the project's approved callee records: a proposed
- *    function whose signature contradicts an approved callee's
- *    recorded types at the same position fails the `signature`
- *    obligation (stored with detail; the proposal may still pend but
- *    the obligation blocks approval — D23). Limits: types are compared
- *    as normalized tokens; pointer stars / whitespace normalized away;
- *    names inside the signature are ignored; arity mismatch against
- *    the calendar of approved callees for THIS logical is a
- *    contradiction only when the callee is self-referential.
- * 4. **Obligations** — seeded on first proposal per card:
+ * 2. **Stage-1 report contract** (PR1 W1 #1/#4 — `evidence:{}` or a bare
+ *    valid name can no longer pend/approve): a Stage-1 proposal must
+ *    carry ≥1 anchor, a non-empty `summary`, a non-empty `c_signature`
+ *    (for kind `function`), and — at `deep` depth — non-trivial
+ *    `algorithm_notes` + non-empty `types_json`. Violations reject with
+ *    `{ok:false, code:'incomplete_report'}` BEFORE any proposal/dict
+ *    rows are written (obligations seeded failed for the detail).
+ *    Stage-2 proposals are exempt: their report contract is the target
+ *    file + gates, not evidence anchors (assembler Stage-2 text).
+ * 3. **Computed confidence** = anchorCoverage × sourceFactor, clamped
+ *    [0,1], following the skill-full.md §"FID-style confidence ladder"
+ *    (PR1 W1 #7 — `guess` capped low; `reflection` factor 0.9 used):
+ *    - `guess` anchors = `disasm_offset`-ONLY anchors (no string xref,
+ *      no rtype corroboration): factor {@link GUESS_SOURCE_FACTOR} (0.5)
+ *      → stored confidence capped at 0.5 even at full coverage.
+ *    - `reflection` anchors = any `rtype_va` anchor present:
+ *      factor {@link SOURCE_FACTORS.reflection} (0.9).
+ *    - `exact_anchor` = everything else (offset+string / string-only):
+ *      factor 1.0.
+ *    The agent's own number is advisory only and never stored.
+ * 4. **Signature unification** — proposed `c_signature` parameter
+ *    types are extracted (see limits below) and compared against the
+ *    project's approved callee records along the card logical's call
+ *    edges (PR1 W1 #6 — callee-side check, not only self): every callee
+ *    logical with an approved `function` symbol whose edge exists,
+ *    checked positionally (arity + complete normalized type tokens).
+ *    A callee whose approval state/type information cannot establish
+ *    compatibility is recorded as an indeterminate detail on the
+ *    `signature` obligation (status stays `pending`/`unknown`, NEVER
+ *    `satisfied`); a contradiction fails it. Limits: types are compared
+ *    as complete normalized multiword tokens with param names stripped
+ *    (PR1 W1 #10 — `unsigned int x` ≠ `unsigned long x`); pointer
+ *    stars/whitespace normalized away; function-pointer / nested-paren
+ *    params are out of scope and reported indeterminate.
+ * 5. **Obligations** — seeded on first proposal per card:
  *    `name`, `signature`, `evidence_anchors` (rows in `obligations`).
  *    Approval requires every required obligation `satisfied`
  *    (or an explicit recorded override) — D23.
+ *
+ * Proposal lifecycle (PR1 W1 #2/#3): a new pending proposal for a
+ * `(card, kind)` supersedes (status `rejected`) every older pending
+ * proposal for the same `(card, kind)`, so approval can never accept
+ * a superseded row — approval binds to exactly the latest attempt's
+ * proposals per kind. Name claims are pre-checked against `symbols`
+ * AND other pending proposals for a DIFFERENT logical BEFORE any
+ * insert and before approval's caller-side effects (`conflict` /
+ * typed `NameConflictError` at approval).
  *
  * All writes run inside `immediateTransaction` (M2 helper). Nested use
  * (ambient transaction) joins it via `db.inTransaction`, matching the
@@ -64,18 +92,49 @@ import { exportArtifacts } from "./exporter";
 export const C_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
- * Source factors for computed confidence (D23):
- * - `exact_anchor`: every anchor resolves exactly → 1.0
+ * Source factors for computed confidence (D23; ladder per skill-full.md
+ * §"FID-style confidence ladder", PR1 W1 #7):
+ * - `exact_anchor`: corroborated anchors (string xref / rtype+offset) → 1.0
  * - `reflection`: rtype-anchored claims → 0.9
- * - `agent`: agent proposals are anchor-backed by construction, so the
- *   factor is 1.0 and the computed confidence is the anchor-coverage
- *   ratio itself (partial coverage lowers it proportionally).
+ * - `guess`: disasm_offset-only anchors (an offset into unread text is a
+ *   guess until corroborated) → capped low, {@link GUESS_SOURCE_FACTOR}
+ * - `agent`: legacy alias for the exact-anchor factor (proposals are
+ *   anchor-backed by construction; partial coverage lowers the product).
  */
 export const SOURCE_FACTORS = {
   exact_anchor: 1.0,
   reflection: 0.9,
+  guess: 0.5,
   agent: 1.0,
 } as const;
+
+/** Confidence ceiling for offset-only ("guess") proposals (skill-full.md ladder). */
+export const GUESS_SOURCE_FACTOR = SOURCE_FACTORS.guess;
+
+/** Anchor kind class used for the confidence ladder (PR1 W1 #7). */
+export type AnchorKind = "guess" | "reflection" | "exact_anchor";
+
+/** Classify one anchor for the source-factor ladder. */
+export function anchorKindOf(anchor: EvidenceAnchor): AnchorKind {
+  if (anchor.rtype_va !== undefined) return "reflection";
+  if (anchor.string_xref !== undefined) return "exact_anchor";
+  return "guess";
+}
+
+/**
+ * Source factor for a proposal's anchors (PR1 W1 #7): the WEAKEST anchor
+ * kind dominates — a proposal is only as corroborated as its weakest
+ * citation. Empty anchor sets score 0 (no evidence, no confidence).
+ */
+export function sourceFactorForAnchors(anchors: EvidenceAnchor[]): number {
+  if (anchors.length === 0) return 0;
+  let factor: number = SOURCE_FACTORS.exact_anchor;
+  for (const a of anchors) {
+    const f: number = SOURCE_FACTORS[anchorKindOf(a)];
+    if (f < factor) factor = f;
+  }
+  return factor;
+}
 
 /** Proposal kinds admitted by the schema CHECK. */
 export const PROPOSAL_KINDS = ["function", "global", "struct", "enum"] as const;
@@ -120,7 +179,7 @@ export type ProposeResult =
     }
   | {
       ok: false;
-      code: "invalid_name" | "conflict" | "unresolvable_anchor";
+      code: "invalid_name" | "conflict" | "unresolvable_anchor" | "incomplete_report";
       failureClass: "code";
       reason: string;
       /** For conflicts: the logical that already claims the name. */
@@ -152,6 +211,14 @@ export interface ApproveOptions {
   now?: string;
   /** Explicit recorded override (D23: override reason persisted on obligations). */
   overrideReason?: string;
+  /**
+   * Status guard (PR1 #17 reject-race): when set, approval requires
+   * the card to currently hold exactly this status — checked FIRST
+   * inside the transaction, before obligations/name pre-checks, so a
+   * reject that lands during approval aborts cleanly with zero side
+   * effects. Direct registry callers omit it (legacy behavior).
+   */
+  requireStatus?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,11 +237,25 @@ interface InstanceForAnchor {
  *   the project;
  * - a `function_instances` row exists for that binary at
  *   `anchor.address`;
- * - the anchor-kind leg: `disasm_offset` within the disassembly
- *   length / `string_xref` present in `strings_json` / `rtype_va`
- *   present (in strings or disassembly text).
+ * - the anchor-kind leg: `disasm_offset` strictly inside the actual
+ *   disassembly length (empty disassembly admits NO offset — PR1 W1
+ *   #9; a `Math.max(1, len)` window let offset 0 "resolve" against
+ *   empty text) / `string_xref` present in `strings_json` / `rtype_va`
+ *   present (in strings or disassembly text);
+ * - when `expectedLogicalId` is given (proposal validation), the
+ *   resolved `(binary, address)` must belong to that logical's
+ *   `logical_members` (PR1 W1 #5 — anchors citing a different
+ *   logical's address in the same binary never resolve for this card;
+ *   anchors from either binary are fine when both belong to the
+ *   logical). The bare exported resolver keeps project-scope semantics
+ *   for tests/diagnostics when the logical is omitted.
  */
-export function resolveAnchor(reaDb: ReaDb, projectId: string, anchor: EvidenceAnchor): boolean {
+export function resolveAnchor(
+  reaDb: ReaDb,
+  projectId: string,
+  anchor: EvidenceAnchor,
+  expectedLogicalId?: string,
+): boolean {
   const binary = reaDb.db
     .prepare("SELECT id, sha256 FROM binaries WHERE project_id = ? AND sha256 = ?")
     .get(projectId, anchor.binary_sha256) as { id: string; sha256: string } | null;
@@ -186,9 +267,20 @@ export function resolveAnchor(reaDb: ReaDb, projectId: string, anchor: EvidenceA
     .get(binary.id, anchor.address.toLowerCase()) as InstanceForAnchor | null;
   if (inst === null) return false;
 
+  if (expectedLogicalId !== undefined) {
+    const member = reaDb.db
+      .prepare(
+        "SELECT 1 AS ok FROM logical_members WHERE project_id = ? AND logical_function_id = ? AND binary_id = ? AND address = ?",
+      )
+      .get(projectId, expectedLogicalId, binary.id, anchor.address.toLowerCase()) as {
+      ok: number;
+    } | null;
+    if (member === null) return false;
+  }
+
   if (anchor.disasm_offset !== undefined) {
     const off = anchor.disasm_offset;
-    if (!Number.isInteger(off) || off < 0 || off >= Math.max(1, inst.disassembly.length)) {
+    if (!Number.isInteger(off) || off < 0 || off >= inst.disassembly.length) {
       return false;
     }
   }
@@ -244,17 +336,19 @@ export function computeConfidence(anchorCoverage: number, sourceFactor: number):
 // ---------------------------------------------------------------------------
 
 /**
- * Extract the parameter-type token list from a C-style signature.
+ * Extract the parameter-type list from a C-style signature.
  *
  * Deterministic limits (documented per D23): the parameter list is
  * taken between the first `(` and its matching `)` (paren depth
  * counted); parameters split on top-level commas (angle-bracket /
- * paren aware); each parameter is reduced to its TYPE token — the
- * last whitespace-separated word that is not the parameter name —
- * with `*` and whitespace normalized away. `void` / empty ⇒ `[]`.
+ * paren aware); each parameter is reduced to its COMPLETE normalized
+ * type — all tokens with the trailing parameter-name dropped when
+ * ≥2 tokens remain, pointer stars folded onto the type (PR1 W1 #10:
+ * `unsigned int x` ≢ `unsigned long x`). `void` / empty ⇒ `[]`.
  * Function-pointer parameters and templates are NOT understood beyond
- * this tokenization; contradictions are only signalled on exact
- * normalized-token mismatches at the same position.
+ * this tokenization (reported indeterminate by the caller); only
+ * exact normalized-type mismatches at the same position signal a
+ * contradiction.
  */
 export function extractParamTypes(signature: string): string[] {
   const open = signature.indexOf("(");
@@ -280,15 +374,22 @@ export function extractParamTypes(signature: string): string[] {
   let paren = 0;
   let current = "";
   const flush = (piece: string): void => {
-    const tokens = piece
-      .replace(/\*/g, " * ")
+    // PR1 W1 #10: compare the COMPLETE normalized type (all tokens,
+    // pointer stars folded onto the type), not just the first token —
+    // `unsigned int x` and `unsigned long x` must NOT collapse to
+    // `unsigned`. Parameter-name stripping: drop a trailing identifier
+    // token when ≥2 tokens remain (the last word of a multi-word
+    // declaration is the declarator name, e.g. `unsigned int count` →
+    // `unsigned int`); a single-token piece is a bare type and is kept
+    // whole. Pointer stars normalize onto the type (`int*` ≡ `int *`)
+    // so `char *s` and `char* s` agree.
+    const raw = piece
+      .replace(/[*[\]]/g, " ")
       .split(/\s+/)
-      .map((t) => t.replace(/[*[\]]/g, ""))
-      .filter((t) => t.length > 0 && t !== "*");
-    // Type token = first token (return-type style) of the declaration,
-    // unless the declaration is a bare type. Parameter names ignored.
-    const typeTok = tokens[0] ?? "";
-    params.push(typeTok);
+      .filter((t) => t.length > 0);
+    const star = piece.includes("*") ? "*" : "";
+    const toks = raw.length >= 2 ? raw.slice(0, -1) : raw;
+    params.push(`${toks.join(" ")}${star}`);
   };
   for (const ch of inner) {
     if (ch === "<") angle++;
@@ -308,18 +409,34 @@ export function extractParamTypes(signature: string): string[] {
 
 interface UnificationResult {
   ok: boolean;
+  indeterminate: boolean;
   detail: string;
+  /** Callee logicals that could not be checked (no approved sig / unsupported shape). */
+  indeterminateCallees: string[];
 }
 
 /**
- * Compare a proposed signature against the project's approved callee
- * records for the SAME logical (self-referential constraints: the
- * approved record, if any, for this logical's callees is the
- * authority). In M5 the deterministic authority is the approved
- * symbol of any callee whose name the proposal's signature calls —
- * simplified here to: the approved symbol for THIS logical, when it
- * exists, must agree positionally. A positional type-token mismatch
- * or an arity mismatch is a contradiction.
+ * Approved-callee signature check for a proposed signature (PR1 W1 #6 —
+ * previously it compared only the caller's OWN prior signature, so a
+ * new caller contradicting an approved callee passed silently).
+ *
+ * Authority: the caller's call edges (`call_edges` via
+ * `logical_members`) to every callee logical with an approved
+ * `function` symbol, plus the existing self-referential case (the
+ * approved record for THIS logical, when re-proposing). Each approved
+ * callee's recorded param types are compared positionally against the
+ * proposal's: arity or complete-token mismatch = contradiction.
+ *
+ * Honest limits (documented, never papered over): a callee with no
+ * approved signature, or a parameter shape this tokenizer cannot
+ * understand (function-pointer / nested-paren declarations), does NOT
+ * establish compatibility — it is reported in
+ * `indeterminateCallees` and the signature obligation stays
+ * indeterminate (never `satisfied`). When NO callee constraint exists
+ * at all the check is vacuously consistent (`ok`, not indeterminate)
+ * only because there is nothing to contradict — the caller folds that
+ * into the indeterminate set upstream (no call edges / no approved
+ * callees ⇒ indeterminate detail, see proposeSymbol).
  */
 function unifySignature(
   reaDb: ReaDb,
@@ -327,31 +444,108 @@ function unifySignature(
   logicalFunctionId: string,
   proposedSignature: string,
 ): UnificationResult {
-  const approved = reaDb.db
-    .prepare(
-      "SELECT c_signature FROM symbols WHERE project_id = ? AND logical_function_id = ? AND kind = 'function'",
-    )
-    .get(projectId, logicalFunctionId) as { c_signature: string } | null;
-  if (approved === null || approved.c_signature.length === 0) {
-    return { ok: true, detail: "no approved callee constraint for this logical" };
-  }
-  const want = extractParamTypes(approved.c_signature);
-  const got = extractParamTypes(proposedSignature);
-  if (want.length !== got.length) {
-    return {
-      ok: false,
-      detail: `arity mismatch vs approved callee signature: approved ${want.length} params, proposed ${got.length}`,
-    };
-  }
-  for (let i = 0; i < want.length; i++) {
-    if (want[i] !== got[i]) {
+  const unsupported = (sig: string): boolean =>
+    sig.includes("(") && /\(\s*\*/.test(sig.slice(sig.indexOf("("))) === true;
+
+  const approvedFor = (lid: string): string | null => {
+    const row = reaDb.db
+      .prepare(
+        "SELECT c_signature FROM symbols WHERE project_id = ? AND logical_function_id = ? AND kind = 'function'",
+      )
+      .get(projectId, lid) as { c_signature: string } | null;
+    return row !== null && row.c_signature.length > 0 ? row.c_signature : null;
+  };
+
+  const compare = (calleeId: string, approvedSig: string): UnificationResult | null => {
+    const want = extractParamTypes(approvedSig);
+    const got = extractParamTypes(proposedSignature);
+    if (want.length !== got.length) {
       return {
         ok: false,
-        detail: `param ${i} type mismatch vs approved callee signature: approved '${want[i]}', proposed '${got[i]}'`,
+        indeterminate: false,
+        detail: `arity mismatch vs approved callee ${calleeId} signature: approved ${want.length} params, proposed ${got.length}`,
+        indeterminateCallees: [],
       };
     }
+    for (let i = 0; i < want.length; i++) {
+      if (want[i] !== got[i]) {
+        return {
+          ok: false,
+          indeterminate: false,
+          detail: `param ${i} type mismatch vs approved callee ${calleeId} signature: approved '${want[i]}', proposed '${got[i]}'`,
+          indeterminateCallees: [],
+        };
+      }
+    }
+    return null;
+  };
+
+  // Callee logicals reached through the caller's call edges.
+  const calleeRows = reaDb.db
+    .prepare(
+      `SELECT DISTINCT lm2.logical_function_id AS callee_id
+       FROM logical_members lm1
+       JOIN call_edges ce ON ce.binary_id = lm1.binary_id AND ce.caller_address = lm1.address
+       JOIN logical_members lm2 ON lm2.binary_id = ce.binary_id AND lm2.address = ce.callee_address
+       WHERE lm1.logical_function_id = ? AND lm1.project_id = ? AND lm2.project_id = ?
+       ORDER BY lm2.logical_function_id`,
+    )
+    .all(logicalFunctionId, projectId, projectId) as Array<{ callee_id: string }>;
+  const calleeIds = calleeRows.map((r) => r.callee_id).filter((id) => id !== logicalFunctionId);
+
+  const indeterminate: string[] = [];
+  let checked = 0;
+  for (const calleeId of calleeIds) {
+    const sig = approvedFor(calleeId);
+    if (sig === null) {
+      indeterminate.push(calleeId);
+      continue;
+    }
+    if (unsupported(sig) || unsupported(proposedSignature)) {
+      indeterminate.push(calleeId);
+      continue;
+    }
+    const bad = compare(calleeId, sig);
+    if (bad !== null) return bad;
+    checked++;
   }
-  return { ok: true, detail: "signature agrees with approved callee constraints" };
+
+  // Self-referential constraint (unchanged semantics, same message shape
+  // the re-proposal test pins): the approved record for THIS logical.
+  const selfSig = approvedFor(logicalFunctionId);
+  if (selfSig !== null) {
+    if (unsupported(selfSig) || unsupported(proposedSignature)) {
+      indeterminate.push(logicalFunctionId);
+    } else {
+      const bad = compare(logicalFunctionId, selfSig);
+      if (bad !== null) {
+        return {
+          ...bad,
+          detail: bad.detail.replace(`callee ${logicalFunctionId}`, "approved callee"),
+        };
+      }
+      checked++;
+    }
+  }
+
+  if (checked === 0) {
+    return {
+      ok: true,
+      indeterminate: true,
+      detail:
+        "no approved callee signature establishes compatibility (callees unapproved or type shapes unsupported)",
+      indeterminateCallees: [...new Set(indeterminate)],
+    };
+  }
+  return {
+    ok: true,
+    indeterminate: indeterminate.length > 0,
+    detail:
+      indeterminate.length > 0
+        ? `agrees with ${checked} approved callee signature(s); indeterminate for ${indeterminate.length} callee(s): ${[...new Set(indeterminate)].join(", ")}`
+        : `signature agrees with ${checked} approved callee signature(s)`,
+    indeterminateCallees: [...new Set(indeterminate)],
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +588,56 @@ function setObligation(
   });
 }
 
+/**
+ * Typed name-conflict failure for approval (PR1 W1 #3): thrown by
+ * {@link approveCardProposals} BEFORE any caller-side effect when a
+ * pending proposal's name is claimed by a different logical (approved
+ * symbol or another pending proposal). Exported so callers/routes can
+ * distinguish it from obligation blocks and map it to HTTP 409.
+ */
+export class NameConflictError extends Error {
+  readonly proposedName: string;
+  readonly conflictingLogicalId: string;
+  constructor(proposedName: string, conflictingLogicalId: string) {
+    super(
+      `approveCardProposals: name '${proposedName}' already claimed by logical ${conflictingLogicalId}`,
+    );
+    this.name = "NameConflictError";
+    this.proposedName = proposedName;
+    this.conflictingLogicalId = conflictingLogicalId;
+  }
+}
+
+/**
+ * Supersede every OTHER pending proposal for `(cardId, kind)` (PR1 W1
+ * #2): a new submission is the only live candidate for that kind, so a
+ * later approval can never accept the rejected attempt alongside the
+ * corrected one. Superseded rows move to status `rejected`.
+ */
+function supersedePendingForCardKind(reaDb: ReaDb, cardId: string, kind: string): void {
+  reaDb.db
+    .prepare(
+      "UPDATE symbol_proposals SET status = 'rejected' WHERE card_id = ? AND kind = ? AND status = 'pending'",
+    )
+    .run(cardId, kind);
+}
+
+/** Non-triviality test for deep-depth report fields (PR1 W1 #1). */
+function isNonTrivialText(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const t = value.trim();
+  if (t.length < 8) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(t);
+  } catch {
+    return true;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+  const obj = parsed as Record<string, unknown>;
+  return Object.keys(obj).length > 0;
+}
+
 export function withTxForRea<T>(reaDb: ReaDb, fn: () => T): T {
   return reaDb.db.inTransaction ? fn() : reaDb.immediateTransaction(fn);
 }
@@ -406,15 +650,28 @@ export function withTxForRea<T>(reaDb: ReaDb, fn: () => T): T {
  * Validate and record one agent symbol proposal (D23).
  *
  * Order of checks (all inside one immediate transaction):
+ * 0. Stage-1 report contract (PR1 W1 #1): ≥1 anchor, non-empty
+ *    `summary`, non-empty `c_signature` for kind `function`, and at
+ *    `deep` depth non-trivial `algorithm_notes` + `types_json` —
+ *    violations → `{ok:false, code:'incomplete_report'}` BEFORE any
+ *    proposal row is written (obligations seeded failed). Stage-2
+ *    proposals skip this gate (their contract is the target file).
  * 1. C-identifier shape — invalid → `{ok:false, code:'invalid_name'}`.
  * 2. Name claimed by a DIFFERENT logical in `symbols` → stored as
  *    `status='conflict'` with reason, returns `{ok:false, code:'conflict'}`.
- * 3. Anchor resolution — EVERY claim must resolve; any unresolvable
- *    anchor → REJECTED `{ok:false, code:'unresolvable_anchor',
+ *    A DIFFERENT logical with a live PENDING proposal for the same
+ *    `(kind, name)` also conflicts (PR1 W1 #3 propose-time surface:
+ *    the second proposal is stored `conflict`, never pends).
+ * 3. Anchor resolution — EVERY claim must resolve against the card
+ *    logical's OWN members (PR1 W1 #5); any unresolvable anchor →
+ *    REJECTED `{ok:false, code:'unresolvable_anchor',
  *    failureClass:'code'}`, nothing stored as pending.
- * 4. Signature unification — contradiction stores the `signature`
- *    obligation `failed` (proposal may still pend; approval blocked).
- * 5. Stored `pending` with COMPUTED confidence (agent advisory ignored
+ * 4. Supersede (PR1 W1 #2): prior pending proposals for this
+ *    `(card, kind)` → `rejected`, so approval binds to this attempt.
+ * 5. Signature unification — contradiction stores the `signature`
+ *    obligation `failed`; indeterminate callee coverage stores
+ *    `unknown` with detail (proposal pends; approval blocked).
+ * 6. Stored `pending` with COMPUTED confidence (agent advisory ignored
  *    for the stored value); obligations seeded/updated.
  */
 export function proposeSymbol(
@@ -444,10 +701,64 @@ export function proposeSymbol(
       };
     }
 
-    const claim = getSymbolByName(reaDb, projectId, proposal.kind, proposal.proposedName);
     const proposalId =
       opts.id ??
       `prop:${proposal.cardId}:${proposal.proposedName}:${now}:${Math.random().toString(36).slice(2, 8)}`;
+    const anchors = extractAnchors(proposal.evidence);
+
+    // 0. Stage-1 report contract (PR1 W1 #1). Mirror of assembler.ts
+    // stage1ContractText: full ⇒ name/c_signature/summary/anchors
+    // always required; deep additionally algorithm_notes + types_json
+    // non-trivial. Rejects BEFORE inserting any proposal row.
+    if (card.stage === 1) {
+      const missing: string[] = [];
+      if (anchors.length === 0) missing.push("evidence anchors (≥1 required)");
+      if ((proposal.summary ?? "").trim().length === 0) missing.push("summary");
+      if (proposal.kind === "function" && (proposal.cSignature ?? "").trim().length === 0) {
+        missing.push("c_signature");
+      }
+      if (card.report_depth === "deep") {
+        if (!isNonTrivialText(proposal.algorithmNotes)) missing.push("algorithm_notes");
+        if (!isNonTrivialText(proposal.typesJson)) missing.push("types_json");
+      }
+      if (missing.length > 0) {
+        seedObligations(reaDb, proposal.cardId, now);
+        setObligation(
+          reaDb,
+          proposal.cardId,
+          "evidence_anchors",
+          "failed",
+          {
+            reason: `incomplete Stage-1 report: missing ${missing.join(", ")}`,
+            missing,
+          },
+          now,
+        );
+        return {
+          ok: false,
+          code: "incomplete_report",
+          failureClass: "code",
+          reason: `incomplete Stage-1 report for card ${proposal.cardId}: missing ${missing.join(", ")} (evidence:{}/empty fields never pend)`,
+        };
+      }
+    }
+
+    const claim = getSymbolByName(reaDb, projectId, proposal.kind, proposal.proposedName);
+
+    // Name claimed by a different logical's live PENDING proposal
+    // (PR1 W1 #3 propose-time surface). First pending wins; the second
+    // is stored `conflict` and returns `code:'conflict'` — approval's
+    // pre-check (#3, approveCardProposals) is the backstop.
+    const pendingConflictRow = reaDb.db
+      .prepare(
+        `SELECT id, logical_function_id FROM symbol_proposals
+         WHERE project_id = ? AND kind = ? AND proposed_name = ? AND status = 'pending'
+           AND logical_function_id != ? ORDER BY created_at, id LIMIT 1`,
+      )
+      .get(projectId, proposal.kind, proposal.proposedName, card.logical_function_id) as {
+      id: string;
+      logical_function_id: string;
+    } | null;
 
     if (claim !== null && claim.logical_function_id !== card.logical_function_id) {
       insertProposal(reaDb, {
@@ -487,10 +798,47 @@ export function proposeSymbol(
       };
     }
 
-    const anchors = extractAnchors(proposal.evidence);
+    if (pendingConflictRow !== null) {
+      insertProposal(reaDb, {
+        id: proposalId,
+        card_id: proposal.cardId,
+        project_id: projectId,
+        logical_function_id: card.logical_function_id,
+        kind: proposal.kind,
+        proposed_name: proposal.proposedName,
+        c_signature: proposal.cSignature ?? "",
+        summary: proposal.summary ?? "",
+        algorithm_notes: proposal.algorithmNotes ?? "",
+        types_json: proposal.typesJson ?? "{}",
+        evidence_json: JSON.stringify(proposal.evidence),
+        confidence: 0,
+        status: "conflict",
+        conflict_reason: `name '${proposal.proposedName}' already claimed by pending proposal ${pendingConflictRow.id} (logical ${pendingConflictRow.logical_function_id})`,
+        created_at: now,
+      });
+      seedObligations(reaDb, proposal.cardId, now);
+      setObligation(
+        reaDb,
+        proposal.cardId,
+        "name",
+        "failed",
+        {
+          reason: `name conflict: pending proposal ${pendingConflictRow.id} (logical ${pendingConflictRow.logical_function_id}) claims '${proposal.proposedName}' first`,
+        },
+        now,
+      );
+      return {
+        ok: false,
+        code: "conflict",
+        failureClass: "code",
+        reason: `name '${proposal.proposedName}' already claimed by pending proposal ${pendingConflictRow.id} (logical ${pendingConflictRow.logical_function_id})`,
+        conflictingLogicalId: pendingConflictRow.logical_function_id,
+      };
+    }
+
     const unresolved: EvidenceAnchor[] = [];
     for (const a of anchors) {
-      if (!resolveAnchor(reaDb, projectId, a)) unresolved.push(a);
+      if (!resolveAnchor(reaDb, projectId, a, card.logical_function_id)) unresolved.push(a);
     }
     if (unresolved.length > 0) {
       seedObligations(reaDb, proposal.cardId, now);
@@ -513,8 +861,12 @@ export function proposeSymbol(
       };
     }
 
+    // Supersede prior attempts for this (card, kind) — approval binds
+    // to exactly this latest attempt (PR1 W1 #2).
+    supersedePendingForCardKind(reaDb, proposal.cardId, proposal.kind);
+
     const anchorCoverage = anchors.length === 0 ? 0 : 1;
-    const computedConfidence = computeConfidence(anchorCoverage, SOURCE_FACTORS.agent);
+    const computedConfidence = computeConfidence(anchorCoverage, sourceFactorForAnchors(anchors));
 
     insertProposal(reaDb, {
       id: proposalId,
@@ -547,11 +899,14 @@ export function proposeSymbol(
       },
       now,
     );
+    // Name obligation (PR1 W1 #8): a claim owned by THIS logical is
+    // satisfied (no override needed); `claim` here is same-logical by
+    // elimination (different-logical claims conflicted above).
     setObligation(
       reaDb,
       proposal.cardId,
       "name",
-      claim === null ? "satisfied" : "pending",
+      "satisfied",
       {
         proposedName: proposal.proposedName,
         claimedBySameLogical: claim !== null,
@@ -565,14 +920,28 @@ export function proposeSymbol(
       card.logical_function_id,
       proposal.cSignature ?? "",
     );
-    if (unification.ok) {
+    if (!unification.ok) {
       setObligation(
         reaDb,
         proposal.cardId,
         "signature",
-        "satisfied",
+        "failed",
         {
           detail: unification.detail,
+        },
+        now,
+      );
+    } else if (unification.indeterminate) {
+      // No approved callee establishes compatibility — indeterminate,
+      // NEVER satisfied (PR1 W1 #6). The obligation stays blocking.
+      setObligation(
+        reaDb,
+        proposal.cardId,
+        "signature",
+        "unknown",
+        {
+          detail: unification.detail,
+          indeterminateCallees: unification.indeterminateCallees,
         },
         now,
       );
@@ -581,7 +950,7 @@ export function proposeSymbol(
         reaDb,
         proposal.cardId,
         "signature",
-        "failed",
+        "satisfied",
         {
           detail: unification.detail,
         },
@@ -598,6 +967,42 @@ export function proposeSymbol(
 // ---------------------------------------------------------------------------
 
 /**
+ * Reject a card's pending proposals (PR1 W1 #2 — route-side reject
+ * (`POST /api/cards/:id/reject`, transitions `in_review→ready`) calls
+ * this so the rejected attempt can never be promoted by a later
+ * approval: every pending proposal for the card moves to `rejected`
+ * and the obligations are reset to `pending` (fail-closed ledger —
+ * a corrected submission must re-satisfy them).
+ *
+ * Idempotent; safe on cards with no pending proposals. Runs in the
+ * ambient transaction when present.
+ */
+export function rejectCardProposals(reaDb: ReaDb, cardId: string): void {
+  withTxForRea(reaDb, () => {
+    const card = getCard(reaDb, cardId);
+    if (card === null) throw new Error(`rejectCardProposals: unknown card ${cardId}`);
+    const now = new Date().toISOString();
+    reaDb.db
+      .prepare(
+        "UPDATE symbol_proposals SET status = 'rejected' WHERE card_id = ? AND status = 'pending'",
+      )
+      .run(cardId);
+    // Reset the ledger: prior satisfaction belonged to the rejected
+    // attempt and must not carry over to a corrected submission.
+    for (const kind of OBLIGATION_KINDS) {
+      setObligation(
+        reaDb,
+        cardId,
+        kind,
+        "pending",
+        { reason: "card rejected; awaiting resubmission" },
+        now,
+      );
+    }
+  });
+}
+
+/**
  * Atomically approve a card's pending proposals (D14/D23):
  * promote pending → `symbols` (version bump on re-approval), mark
  * obligations satisfied where closed, cascade stale to callers when
@@ -610,6 +1015,20 @@ export function proposeSymbol(
  * obligations then carry the override reason; D23 explicit override).
  * Runs inside `immediateTransaction` (joins an ambient transaction
  * when the server opens one, matching the scheduler seam).
+ *
+ * PR1 W1 #4 (Stage-1 eligibility): a Stage-1 card with no eligible
+ * report (no pending proposal, or required obligations empty) is
+ * NEVER flipped to `approved` — approval throws instead of unlocking
+ * Stage 2. The Stage-2 no-proposal path is preserved (approval is a
+ * pure status flip with no symbol promotion).
+ *
+ * PR1 W1 #3 (name pre-check): every pending proposal's name is
+ * validated against `symbols` AND other cards' pending proposals
+ * BEFORE the card status flip and BEFORE any promotions; a conflict
+ * throws {@link NameConflictError} cleanly so callers can run this
+ * BEFORE caller-side effects (worktree merge/removal). Approval binds
+ * to the latest attempt per kind (superseded rows are `rejected`,
+ * #2): only `pending` rows promote.
  */
 export function approveCardProposals(
   reaDb: ReaDb,
@@ -620,6 +1039,13 @@ export function approveCardProposals(
     const now = opts.now ?? new Date().toISOString();
     const card = getCard(reaDb, cardId);
     if (card === null) throw new Error(`approveCardProposals: unknown card ${cardId}`);
+    // Status guard FIRST (PR1 #17): a caller that requires a specific
+    // status (routes: `in_review`) aborts here if a reject won the race.
+    if (opts.requireStatus !== undefined && card.status !== opts.requireStatus) {
+      throw new Error(
+        `approveCardProposals: card ${cardId} is ${card.status}, required ${opts.requireStatus} (approval aborted before any side effect)`,
+      );
+    }
     const projectId = card.project_id;
 
     const obligations = reaDb.db
@@ -650,6 +1076,49 @@ export function approveCardProposals(
       }
     }
 
+    const pending = listPendingProposalsByCard(reaDb, cardId);
+
+    // Stage-1 eligibility (PR1 W1 #4): no pending proposal or an empty
+    // obligation ledger means there is no eligible Stage-1 report —
+    // fail closed instead of flipping status and unlocking Stage 2.
+    // Stage-2 keeps its no-proposal path (pure status flip).
+    if (card.stage === 1) {
+      if (pending.length === 0) {
+        throw new Error(
+          `approveCardProposals: Stage-1 card ${cardId} has no pending proposal (no eligible Stage-1 report); refusing to approve`,
+        );
+      }
+      if (obligations.length === 0 && opts.overrideReason === undefined) {
+        throw new Error(
+          `approveCardProposals: Stage-1 card ${cardId} has no obligations (no eligible Stage-1 report); refusing to approve`,
+        );
+      }
+    }
+
+    // Name pre-check (PR1 W1 #3): validate every pending proposal's
+    // name against approved symbols AND other cards' pending
+    // proposals BEFORE the status flip and BEFORE any insert — a
+    // conflict throws NameConflictError with zero side effects, so
+    // callers never reach git/worktree effects on a doomed approval.
+    for (const p of pending) {
+      const claim = getSymbolByName(reaDb, projectId, p.kind, p.proposed_name);
+      if (claim !== null && claim.logical_function_id !== p.logical_function_id) {
+        throw new NameConflictError(p.proposed_name, claim.logical_function_id);
+      }
+      const otherPending = reaDb.db
+        .prepare(
+          `SELECT logical_function_id FROM symbol_proposals
+           WHERE project_id = ? AND kind = ? AND proposed_name = ? AND status = 'pending'
+             AND card_id != ? AND logical_function_id != ? LIMIT 1`,
+        )
+        .get(projectId, p.kind, p.proposed_name, cardId, p.logical_function_id) as {
+        logical_function_id: string;
+      } | null;
+      if (otherPending !== null) {
+        throw new NameConflictError(p.proposed_name, otherPending.logical_function_id);
+      }
+    }
+
     // Atomic approval (D14): when the card sits in_review (the M7/M9
     // human-approve shape), transitionCard flips it to approved as
     // part of this same transaction — unlock math (M4) keys off card
@@ -661,7 +1130,6 @@ export function approveCardProposals(
       transitionCard(reaDb, cardId, "approved", { now });
     }
 
-    const pending = listPendingProposalsByCard(reaDb, cardId);
     const promoted: ProposalSummary[] = [];
     const staled = new Set<string>();
 

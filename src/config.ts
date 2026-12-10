@@ -76,8 +76,20 @@ export const reaConfigSchema = z.object({
    * Empty string means "resolve the XDG default".
    */
   dataDir: z.string().default(""),
-  /** D22 winner from the M0 bake-off; the other tool is the documented fallback. */
-  prepassTool: z.enum(["unstrip", "goresym"]).default("unstrip"),
+  /**
+   * D22 winner from the M0 bake-off. `"goresym"` is REJECTED at parse time
+   * (PR1 #11): the pinned GoReSym constants in {@link PREPASS_PINS} document
+   * the fallback identity, but no adapter exists — the importer always
+   * runs unstrip, so accepting the value would silently ignore an
+   * operator's explicit tool choice. Re-admit only with a real adapter.
+   */
+  prepassTool: z
+    .enum(["unstrip", "goresym"])
+    .default("unstrip")
+    .refine((value) => value === "unstrip", {
+      message:
+        'prepassTool "goresym" is not implemented (importer always runs unstrip; pinned constants documented only) — use "unstrip"',
+    }),
   /** Spike F ADOPT (web-tree-sitter + gopls under Bun). */
   treeSitterEnabled: z.boolean().default(true),
   /** Per-project L2 gate argv arrays (target build/lint/test). Never shell strings. */

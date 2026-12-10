@@ -46,6 +46,22 @@ done
 PROJECT_ID="${REA_KANBAN_SMOKE_PROJECT:-magpie-smoke}"
 export REA_KANBAN_DATA_DIR="${REA_KANBAN_DATA_DIR:-${REPO_ROOT}/.scratch/live-smoke-data}"
 
+# (#48) Fresh-environment prerequisites: the data dir and the target
+# repo must exist before `cli import` registers the project. The
+# smoke project reuses a fixed id; a re-run against a warm DB keeps
+# the existing project (import is idempotent per M3) — only fresh
+# dirs are initialized here.
+mkdir -p "${REA_KANBAN_DATA_DIR}"
+TARGET_REPO="${REA_KANBAN_DATA_DIR}/targets/${PROJECT_ID}"
+if [ ! -d "${TARGET_REPO}/.git" ]; then
+  mkdir -p "${TARGET_REPO}"
+  git init --quiet "${TARGET_REPO}"
+  git -C "${TARGET_REPO}" config user.email "live-smoke@localhost"
+  git -C "${TARGET_REPO}" config user.name "Live Smoke"
+  git -C "${TARGET_REPO}" config commit.gpgsign false
+  git -C "${TARGET_REPO}" commit --quiet --allow-empty -m "live-smoke: initial commit (empty target seed)"
+fi
+
 echo "live-smoke: importing ${LINUX_BIN} + ${WIN_BIN} (project ${PROJECT_ID})..." >&2
 # `import` drives the pinned REA container (docker exec ... rea mcp,
 # checkpoint-warm) plus the unstrip pre-pass; sha is computed host-side.
@@ -57,17 +73,37 @@ echo "live-smoke: running ONE Stage-1 card with the configured real agent..." >&
 # available, else the operator passes REA_KANBAN_SMOKE_CARD.
 CARD_ID="${REA_KANBAN_SMOKE_CARD:-}"
 if [ -z "${CARD_ID}" ] && command -v sqlite3 >/dev/null 2>&1; then
-  CARD_ID="$(sqlite3 "${REA_KANBAN_DATA_DIR}/board.db" "SELECT id FROM cards WHERE stage=1 AND status='ready' ORDER BY id LIMIT 1;" 2>/dev/null || true)"
+  CARD_ID="$(sqlite3 "${REA_KANBAN_DATA_DIR}/board.db" "SELECT id FROM cards WHERE project_id='${PROJECT_ID}' AND stage=1 AND status='ready' ORDER BY id LIMIT 1;" 2>/dev/null || true)"
 fi
 if [ -z "${CARD_ID}" ]; then
   echo "live-smoke: no ready Stage-1 card found (set REA_KANBAN_SMOKE_CARD=<cardId> or check the import report)" >&2
   exit 1
 fi
+# (#49) An env-selected card must belong to the smoke project.
+if command -v sqlite3 >/dev/null 2>&1; then
+  SELECTED_PROJECT="$(sqlite3 "${REA_KANBAN_DATA_DIR}/board.db" "SELECT project_id FROM cards WHERE id='${CARD_ID}';" 2>/dev/null || true)"
+  if [ -n "${SELECTED_PROJECT}" ] && [ "${SELECTED_PROJECT}" != "${PROJECT_ID}" ]; then
+    echo "live-smoke: REA_KANBAN_SMOKE_CARD ${CARD_ID} belongs to project ${SELECTED_PROJECT}, not ${PROJECT_ID}" >&2
+    exit 1
+  fi
+fi
 
 # Real agents only (config.defaultAgent). This is the one place the
 # milestone's "never run live CLIs in CI" rule is deliberately
 # overridden by the manual gate above.
-bun run src/cli.ts run "${CARD_ID}"
+RUN_REPORT="$(bun run src/cli.ts run "${CARD_ID}")"
+echo "${RUN_REPORT}"
+RUN_OUTCOME="$(printf '%s' "${RUN_REPORT}" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("outcome",""))
+except Exception:
+    print("")' 2>/dev/null || true)"
+if [ "${RUN_OUTCOME}" != "success" ] && [ "${RUN_OUTCOME}" != "in_review" ]; then
+  echo "live-smoke: run did not reach in_review (outcome=${RUN_OUTCOME:-unparsed}); recording failure" >&2
+  mkdir -p "${REA_KANBAN_DATA_DIR}/live-smoke"
+  printf '%s\n' "${RUN_REPORT}" > "${REA_KANBAN_DATA_DIR}/live-smoke/run-failure.json"
+  exit 1
+fi
 
 VERDICT_DIR="${REA_KANBAN_DATA_DIR}/live-smoke"
 mkdir -p "${VERDICT_DIR}"
@@ -75,12 +111,14 @@ mkdir -p "${VERDICT_DIR}"
 # source zip into scratch (never into a bundle) and compare the
 # card's proposed name/signature to the matching source function.
 GROUND_TRUTH_DIR="${VERDICT_DIR}/source"
+rm -rf "${GROUND_TRUTH_DIR}"
 mkdir -p "${GROUND_TRUTH_DIR}"
-unzip -qo "${SOURCE_ZIP}" -d "${GROUND_TRUTH_DIR}" || true
+unzip -qo "${SOURCE_ZIP}" -d "${GROUND_TRUTH_DIR}" || { echo "live-smoke: ground-truth extraction failed for ${SOURCE_ZIP}" >&2; exit 1; }
 
 bun -e '
 const dbPath = process.env.REA_KANBAN_DATA_DIR + "/board.db";
-const cardId = process.argv[2];
+const cardId = process.argv[1];
+if (!cardId) { console.error("live-smoke: missing card id argument"); process.exit(2); }
 const { Database } = require("bun:sqlite");
 const db = new Database(dbPath, { readonly: true });
 const row = db.query("SELECT proposed_name, c_signature, confidence FROM symbol_proposals WHERE card_id = ? AND status = '"'"'pending'"'"' ORDER BY created_at DESC LIMIT 1").get(cardId);

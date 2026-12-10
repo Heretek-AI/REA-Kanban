@@ -85,39 +85,77 @@ export function App(): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [activeCard, setActiveCard] = useState<BoardCard | null>(null);
   const [flatIndex, setFlatIndex] = useState(0);
+  // (#25) Stable selected-card identity: keyboard shortcuts act on
+  // this id — never on a flat index that filters/board churn can
+  // silently re-point at a different card.
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  // (#26/#31/#42) Monotonic request tokens: a stale async result
+  // (slow earlier project load / detail fetch / StrictMode double
+  // init) is ignored instead of overwriting newer state.
+  const boardLoadToken = useRef(0);
+  const detailToken = useRef(0);
+  const initToken = useRef(0);
+  const loadingProjectId = useRef<string>("");
   const filterRef = useRef<HTMLInputElement>(null);
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
-  const loadBoard = useCallback(async (pid: string) => {
-    if (pid.length === 0) return;
-    try {
-      setBoard(await fetchBoard(pid));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }
-  }, []);
+  const loadBoard = useCallback(
+    async (pid: string) => {
+      if (pid.length === 0) return;
+      const token = ++boardLoadToken.current;
+      try {
+        const payload = await fetchBoard(pid);
+        if (token !== boardLoadToken.current) return; // stale load
+        setBoard(payload);
+        // (#25) Clear the selection when the selected card has left
+        // the project board entirely.
+        if (selectedCardId !== null) {
+          const exists = CARD_STATUSES.some((s) =>
+            (payload.columns[s] ?? []).some((c) => c.id === selectedCardId),
+          );
+          if (!exists) {
+            setSelectedCardId(null);
+            setDetail(null);
+            setActiveCard(null);
+          }
+        }
+      } catch (cause) {
+        if (token !== boardLoadToken.current) return;
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    },
+    [selectedCardId],
+  );
 
   const loadGraph = useCallback(async (pid: string) => {
     if (pid.length === 0) return;
+    const token = ++boardLoadToken.current;
     try {
-      setGraph(await fetchGraph(pid, 2000));
+      const payload = await fetchGraph(pid, 2000);
+      if (token !== boardLoadToken.current) return; // stale load
+      setGraph(payload);
     } catch (cause) {
+      if (token !== boardLoadToken.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     }
   }, []);
 
   useEffect(() => {
+    const token = ++initToken.current;
     void (async () => {
       try {
         const list = await fetchProjects();
+        if (token !== initToken.current) return; // StrictMode stale init (#42)
         setProjects(list);
         if (list.length > 0 && list[0] !== undefined) {
           setProjectId(list[0].id);
+          loadingProjectId.current = list[0].id;
           await loadBoard(list[0].id);
           await loadGraph(list[0].id);
         }
       } catch (cause) {
+        if (token !== initToken.current) return;
         setError(cause instanceof Error ? cause.message : String(cause));
       }
     })();
@@ -125,42 +163,71 @@ export function App(): React.JSX.Element {
 
   // WS push in place (D19): card_transition / run events update state
   // without refetch; run_finished triggers a board reload.
+  // (#33) The subscription is keyed on the PROJECT only — the drawer
+  // match happens inside the handler against live state, so closing
+  // the drawer never tears down (and gaps) the board subscription.
   useEffect(() => {
     if (projectId.length === 0) return undefined;
-    return subscribeBoard(projectId, (event) => {
-      if (event.type === "card_transition") {
-        setBoard((prev) => {
-          if (prev === null) return prev;
-          let moved: BoardCard | undefined;
-          const columns: Record<string, BoardCard[]> = {};
-          for (const status of CARD_STATUSES) {
-            const list = (prev.columns[status] ?? []).filter((c) => {
-              if (c.id === event.cardId) {
-                moved = { ...c, status: event.to as CardStatus };
-                return false;
-              }
-              return true;
-            });
-            columns[status] = list;
-          }
-          if (moved !== undefined) {
-            const target = columns[event.to] ?? [];
-            columns[event.to] = [moved, ...target];
-          }
-          const inProgress = (columns.in_progress ?? []).length;
-          return { ...prev, columns, inProgress };
-        });
-        if (detail?.card.id === event.cardId) {
+    return subscribeBoard(
+      projectId,
+      (event) => {
+        if (event.type === "card_transition") {
+          setBoard((prev) => {
+            if (prev === null) return prev;
+            let moved: BoardCard | undefined;
+            const columns: Record<string, BoardCard[]> = {};
+            for (const status of CARD_STATUSES) {
+              const list = (prev.columns[status] ?? []).filter((c) => {
+                if (c.id === event.cardId) {
+                  moved = { ...c, status: event.to as CardStatus };
+                  return false;
+                }
+                return true;
+              });
+              columns[status] = list;
+            }
+            if (moved !== undefined) {
+              const target = columns[event.to] ?? [];
+              columns[event.to] = [moved, ...target];
+            }
+            const inProgress = (columns.in_progress ?? []).length;
+            return { ...prev, columns, inProgress };
+          });
           setDetail((d) =>
-            d === null ? d : { ...d, card: { ...d.card, status: event.to as CardStatus } },
+            d === null || d.card.id !== event.cardId
+              ? d
+              : { ...d, card: { ...d.card, status: event.to as CardStatus } },
           );
         }
-      }
-      if (event.type === "run_finished") {
+        if (event.type === "board_invalidate") {
+          // (#27) Approval unlocked/staled dependents the registry
+          // only counted — refetch the whole board (simple + correct).
+          void loadBoard(projectId);
+        }
+        if (event.type === "run_finished") {
+          void loadBoard(projectId);
+          // (#40) Refresh the open drawer detail when ITS card
+          // finished a run (token-guarded against close/switch).
+          setDetail((d) => {
+            if (d !== null && d.card.id === event.cardId) {
+              const token = ++detailToken.current;
+              void fetchCardDetail(event.cardId)
+                .then((fresh) => {
+                  if (token === detailToken.current) setDetail(fresh);
+                })
+                .catch(() => undefined);
+            }
+            return d;
+          });
+        }
+      },
+      () => {
+        // (#37) Resubscribe after a WS reconnect: refresh the board
+        // to close any gap accumulated while the socket was down.
         void loadBoard(projectId);
-      }
-    });
-  }, [projectId, detail?.card.id, loadBoard]);
+      },
+    );
+  }, [projectId, loadBoard]);
 
   const filteredColumns = useMemo(() => {
     if (board === null) return null;
@@ -200,13 +267,29 @@ export function App(): React.JSX.Element {
     return map;
   }, [board]);
 
+  // (#26/#31/#34) Detail fetch lives in the event handler with a
+  // selection token — never inside a setState updater (StrictMode
+  // double-invokes updaters and would double-fetch). A fetch that
+  // resolves after close/switch is dropped.
   const openCard = useCallback(async (card: BoardCard) => {
     setActiveCard(card);
+    setSelectedCardId(card.id);
+    const token = ++detailToken.current;
     try {
-      setDetail(await fetchCardDetail(card.id));
+      const fresh = await fetchCardDetail(card.id);
+      if (token !== detailToken.current) return;
+      setDetail(fresh);
     } catch (cause) {
+      if (token !== detailToken.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     }
+  }, []);
+
+  const closeDetail = useCallback(() => {
+    detailToken.current++;
+    setDetail(null);
+    setActiveCard(null);
+    setSelectedCardId(null);
   }, []);
 
   const doRun = useCallback(
@@ -284,7 +367,11 @@ export function App(): React.JSX.Element {
     } else if (sourceCard.status === "in_review" && target === "approved") {
       void doApprove(cardId);
     } else if (sourceCard.status === "in_review" && target === "ready") {
-      void doReject(cardId, prompt("Reject note (required):") ?? "");
+      // (#32) Trim parity with the keyboard path: a whitespace-only
+      // note cancels (never posts an empty-ish reject).
+      const note = prompt("Reject note (required):");
+      if (note !== null && note.trim().length > 0) void doReject(cardId, note.trim());
+      else setNotice("Reject cancelled — a non-empty note is required.");
     } else {
       setNotice(
         `Drag ${sourceCard.status} → ${target} is not a legal card transition; use Run/Approve/Reject (illegal moves are rejected by the state machine).`,
@@ -307,15 +394,28 @@ export function App(): React.JSX.Element {
       }
       if (e.key === "j" || e.key === "k") {
         e.preventDefault();
-        setFlatIndex((i) => {
-          const next = e.key === "j" ? Math.min(flatCards.length - 1, i + 1) : Math.max(0, i - 1);
-          const card = flatCards[next];
-          if (card !== undefined) void openCard(card);
-          return next;
-        });
+        // (#25/#34) Compute the next card OUTSIDE the updater; the
+        // fetch happens in the handler (openCard), not inside
+        // setState (StrictMode-safe), and selection is by stable id.
+        const currentIdx =
+          selectedCardId === null ? -1 : flatCards.findIndex((c) => c.id === selectedCardId);
+        const next =
+          e.key === "j"
+            ? Math.min(flatCards.length - 1, currentIdx + 1)
+            : Math.max(0, currentIdx - 1);
+        const card = flatCards[next];
+        if (card !== undefined) {
+          setFlatIndex(next);
+          void openCard(card);
+        }
         return;
       }
-      const current = flatCards[flatIndex];
+      // (#25) Shortcuts act on the stable selected id — resolve the
+      // live card from the current board, never a flat index.
+      const current =
+        selectedCardId === null
+          ? (flatCards[flatIndex] ?? detail?.card)
+          : (flatCards.find((c) => c.id === selectedCardId) ?? detail?.card);
       if (current === undefined) return;
       if (e.key === "r") {
         e.preventDefault();
@@ -331,7 +431,7 @@ export function App(): React.JSX.Element {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [flatCards, flatIndex, openCard, doRun, doApprove, doReject]);
+  }, [flatCards, flatIndex, selectedCardId, detail?.card, openCard, doRun, doApprove, doReject]);
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
@@ -340,11 +440,15 @@ export function App(): React.JSX.Element {
         <select
           value={projectId}
           onChange={(e) => {
+            // (#26) Hide actions for the old project while the new
+            // one loads: clear the board/selection first.
+            loadingProjectId.current = e.target.value;
             setProjectId(e.target.value);
+            setBoard(null);
+            setGraph(null);
+            closeDetail();
             void loadBoard(e.target.value);
             void loadGraph(e.target.value);
-            setDetail(null);
-            setActiveCard(null);
           }}
           className="h-8 rounded-md border border-zinc-800 bg-zinc-900 px-2 text-sm"
           aria-label="Project"
@@ -507,18 +611,22 @@ export function App(): React.JSX.Element {
         {detail !== null ? (
           <aside className="w-[480px] shrink-0 border-l border-zinc-800 bg-zinc-950">
             <CardDrawer
+              // (#28) Keyed by card id: card-scoped drawer state
+              // (override reason, reject note, active tab) resets
+              // when a different card is opened.
+              key={detail.card.id}
               detail={detail}
               busy={busy}
-              onClose={() => {
-                setDetail(null);
-                setActiveCard(null);
-              }}
+              onClose={closeDetail}
               onChanged={(message) => {
                 setNotice(message);
                 void loadBoard(projectId);
+                const token = ++detailToken.current;
                 void (async () => {
                   try {
-                    setDetail(await fetchCardDetail(detail.card.id));
+                    const fresh = await fetchCardDetail(detail.card.id);
+                    if (token !== detailToken.current) return;
+                    setDetail(fresh);
                   } catch {
                     // card may have been approved/removed — keep stale detail harmless
                   }

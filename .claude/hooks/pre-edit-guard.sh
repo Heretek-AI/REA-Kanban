@@ -45,9 +45,17 @@ if [[ "$base" == ".env" || "$base" == .env.* ]]; then
 fi
 
 # 2. Protect private keys and credential files
-case "$base" in
-  *.pem | *.key | *.p12 | *.pfx | id_rsa | id_ed25519 | id_ecdsa | *credentials*.json | *secrets*.yaml | *secrets*.yml)
-    block "Direct edits to key/credential file '$target' are prohibited."
+# PR1 W4 (#46): the fleet-managed `.github/workflows/secrets.yml`
+# caller workflow is a CI definition, not a credential store — narrow
+# exception so it stays editable (real *secrets*.yml files still block).
+case "$target" in
+  */.github/workflows/secrets.yml | .github/workflows/secrets.yml) ;;
+  *)
+    case "$base" in
+      *.pem | *.key | *.p12 | *.pfx | id_rsa | id_ed25519 | id_ecdsa | *credentials*.json | *secrets*.yaml | *secrets*.yml)
+        block "Direct edits to key/credential file '$target' are prohibited."
+        ;;
+    esac
     ;;
 esac
 

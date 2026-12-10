@@ -66,14 +66,26 @@ factor — the number you supply is advisory. Reason about it honestly:
   anchor FAILS THE WHOLE PROPOSAL as `failure_class='code'` — it does
   not fall back to a lower confidence.
 - Signature calls must agree with approved callee signatures in this
-  bundle: a contradiction with a recorded callee type at the same
-  position fails the signature obligation and blocks approval.
+  bundle. The registry currently compares your signature's parameter
+  TYPES against your OWN previously recorded signature tokens (normalized
+  token equality; pointer stars / whitespace ignored, parameter names
+  ignored) — a contradiction with your own prior tokens fails the
+  signature obligation and blocks approval. Cross-check callee usage
+  yourself from the bundle evidence and REPORT contradictions in your
+  summary; the registry does not yet mechanically verify callee types.
 - Propose a valid C identifier (`^[A-Za-z_][A-Za-z0-9_]*$`). A name
   already approved for a different function is a conflict — propose a
   distinct name.
 
 ## Report contract (short form)
 
-Emit the JSON report described under "Output contract" below. Name,
-signature, summary, and evidence anchors are always required;
-`algorithm_notes` and `types` are optional at `full` depth.
+Submit the report by calling the board MCP tool `rea_propose_symbol`
+(reachable via the `mcp-serve` registration in this worktree) with the
+JSON report fields: cardId, kind="function", proposedName, cSignature,
+summary, evidence (object with `anchors`), and — at deep depth —
+algorithmNotes and typesJson. After the call, ALSO emit the same JSON
+report as your final text block (a ```json fenced block): if the MCP
+call did not land (no pending proposal on the card), dispatch parses
+that final JSON and submits it through the registry as a fallback.
+Name, signature, summary, and evidence anchors are always required;
+`algorithm_notes` and `types_json` are optional at `full` depth.

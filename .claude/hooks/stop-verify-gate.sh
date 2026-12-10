@@ -27,11 +27,13 @@ if ! git -C "$project_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 # Collect modified/staged files (fast, no untracked scan)
-mapfile -t changed_files < <(
+# PR1 W4 (#45): -z NUL-delimited records — non-ASCII filenames are
+# never display-quoted, so dedupe/parse sees verbatim paths.
+mapfile -d '' -t changed_files < <(
   {
-    git -C "$project_dir" diff --name-only --diff-filter=ACMR 2>/dev/null || true
-    git -C "$project_dir" diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true
-  } | sort -u
+    git -C "$project_dir" diff --name-only -z --diff-filter=ACMR 2>/dev/null || true
+    git -C "$project_dir" diff --cached --name-only -z --diff-filter=ACMR 2>/dev/null || true
+  } | sort -z -u
 )
 
 # --- Advisory thread reminder (never blocks) -------------------------------
@@ -43,6 +45,10 @@ mapfile -t changed_files < <(
 # failure skips silently.
 if command -v gh >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
   (
+    # PR1 W4 (#43): run gh in the PROJECT checkout (the caller's cwd
+    # may be a different repo/worktree). Ported copy — fleet upstream
+    # (Heretek-AI/.github) needs the same fix.
+    cd "$project_dir" || exit 0
     pr_number="$(timeout 5 gh pr view --json number --jq '.number' 2>/dev/null)" || exit 0
     case "$pr_number" in
       '' | null | *[!0-9]*) exit 0 ;;
@@ -86,6 +92,15 @@ DEBUG_RE='(^|[[:space:];])(breakpoint\(\)|pdb\.set_trace\(\)|debugger;)([[:space
 NOSONAR_RE='NOSONAR'
 TEST_SKIP_RE='(\b(test|it|describe|suite)\.(skip|only)[[:space:]]*\(|\b(xit|xdescribe)[[:space:]]*\(|@(pytest\.mark\.skip|unittest\.skip)\b)'
 
+# PR1 W4 (#44): a breakpoint/debugger can hide in the INDEX (staged,
+# then edited clean in the worktree) — the worktree grep alone would
+# pass it. Check the staged blob too (git show :path).
+staged_content_has_debug() {
+  local rel="$1"
+  git -C "$project_dir" cat-file -e ":$rel" 2>/dev/null || return 1
+  git -C "$project_dir" show ":$rel" 2>/dev/null | grep -qE "$DEBUG_RE"
+}
+
 added_diff_lines() {
   local rel="$1"
   {
@@ -110,6 +125,8 @@ for rel in "${changed_files[@]}"; do
     *.py | *.js | *.ts | *.jsx | *.tsx | *.mjs | *.cjs)
       if grep -nE "$DEBUG_RE" "$project_dir/$rel" >/dev/null 2>&1; then
         issues+=("leftover debug breakpoint in $rel")
+      elif staged_content_has_debug "$rel"; then
+        issues+=("leftover debug breakpoint in staged $rel (index differs from worktree)")
       fi
       ;;
   esac

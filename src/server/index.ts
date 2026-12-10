@@ -3,7 +3,7 @@ import { extname, join, resolve } from "node:path";
 import { loadConfig, type ReaConfig } from "../config";
 import { openDatabase, type ReaDb } from "../db/client";
 import { createDispatcher, type Dispatcher } from "../dispatch/runner";
-import { type BoardEvent, handleApiRequest, type RouteContext } from "./routes";
+import { type BoardEvent, handleApiRequest, type ImportRunner, type RouteContext } from "./routes";
 
 /**
  * Board server (spec §7 M8.1, §4 D19): `Bun.serve` on `127.0.0.1`
@@ -26,6 +26,14 @@ export interface CreateServerOptions {
   port?: number;
   staticRoot?: string;
   dispatcher?: Dispatcher;
+  /**
+   * Bearer token required on mutating routes + WS upgrades. Defaults
+   * to `REA_KANBAN_AUTH_TOKEN` env when set. Required when the bind
+   * host is non-loopback (#23); loopback binds stay unauthenticated.
+   */
+  authToken?: string;
+  /** Import runner override (tests); default is the live M3 importer. */
+  importRunner?: ImportRunner;
 }
 
 export interface ServerHandle {
@@ -76,6 +84,36 @@ export function createServer(
   opts: CreateServerOptions = {},
 ): ServerHandle {
   const host = opts.host ?? process.env.HOST ?? "127.0.0.1";
+  // (#23) A non-loopback bind without an auth token would expose
+  // unauthenticated mutations to the network — refuse to start.
+  // Loopback (127.0.0.1/::1/localhost) stays unauthenticated by
+  // default so local dev/tests are unchanged.
+  const isLoopback = host === "127.0.0.1" || host === "::1" || host === "localhost";
+  const authToken = opts.authToken ?? process.env.REA_KANBAN_AUTH_TOKEN ?? "";
+  if (!isLoopback && authToken.length === 0) {
+    throw new Error(
+      `rea-kanban: refusing to bind non-loopback host ${host} without authentication — set REA_KANBAN_AUTH_TOKEN (Bearer) or bind 127.0.0.1`,
+    );
+  }
+  const loopbackOrigins = new Set(["http://127.0.0.1", "http://localhost", "http://[::1]"]);
+  const tokenValid = (req: Request): boolean => {
+    if (authToken.length === 0) return true;
+    const header = req.headers.get("authorization") ?? "";
+    if (header === `Bearer ${authToken}`) return true;
+    const url = new URL(req.url);
+    return url.searchParams.get("token") === authToken;
+  };
+  const originOk = (req: Request): boolean => {
+    if (authToken.length === 0) return true;
+    const origin = req.headers.get("origin");
+    if (origin === null) return tokenValid(req);
+    return (
+      origin.startsWith("http://127.0.0.1") ||
+      origin.startsWith("http://localhost") ||
+      origin.startsWith("http://[::1]") ||
+      loopbackOrigins.has(origin)
+    );
+  };
   const port = opts.port ?? Number(process.env.PORT ?? config.serverPort);
   const staticRoot = resolve(
     opts.staticRoot ?? process.env.REA_KANBAN_WEB_DIST ?? defaultStaticRoot(),
@@ -89,6 +127,7 @@ export function createServer(
     db,
     config,
     dispatcher,
+    ...(opts.importRunner !== undefined ? { importRunner: opts.importRunner } : {}),
     broadcastBoard(projectId, event) {
       const subs = boardSubs.get(projectId);
       if (!subs) return;
@@ -157,13 +196,32 @@ export function createServer(
       const path = url.pathname;
 
       if (path.startsWith("/api/")) {
+        // (#23) Mutations require the Bearer token when one is
+        // configured; reads stay open (the board UI is read-mostly).
+        if (authToken.length > 0 && req.method.toUpperCase() !== "GET" && !tokenValid(req)) {
+          return new Response(JSON.stringify({ error: "unauthorized: Bearer token required" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         const res = await handleApiRequest(req, ctx);
         if (res !== null) return res;
       }
 
       const boardWs = /^\/ws\/board\/([^/]+)$/.exec(path);
       if (boardWs?.[1] !== undefined) {
-        const projectId = decodeURIComponent(boardWs[1]);
+        let projectId: string;
+        try {
+          projectId = decodeURIComponent(boardWs[1]);
+        } catch {
+          return new Response(JSON.stringify({ error: "bad_request: malformed id encoding" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (authToken.length > 0 && !(tokenValid(req) && originOk(req))) {
+          return new Response("unauthorized", { status: 401 });
+        }
         if (
           srv.upgrade(req, { data: { topic: `board:${projectId}`, kind: "board", key: projectId } })
         ) {
@@ -173,7 +231,18 @@ export function createServer(
       }
       const cardWs = /^\/ws\/cards\/([^/]+)$/.exec(path);
       if (cardWs?.[1] !== undefined) {
-        const cardId = decodeURIComponent(cardWs[1]);
+        let cardId: string;
+        try {
+          cardId = decodeURIComponent(cardWs[1]);
+        } catch {
+          return new Response(JSON.stringify({ error: "bad_request: malformed id encoding" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (authToken.length > 0 && !(tokenValid(req) && originOk(req))) {
+          return new Response("unauthorized", { status: 401 });
+        }
         if (srv.upgrade(req, { data: { topic: `card:${cardId}`, kind: "card", key: cardId } })) {
           return undefined;
         }

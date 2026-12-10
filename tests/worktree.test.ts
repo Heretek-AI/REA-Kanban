@@ -192,9 +192,10 @@ describe("slugifySymbol + branchNameFor (D7)", () => {
     expect(slugA.endsWith(hashA)).toBe(true);
   });
 
-  test("branch names are rea/fn-<slug>-s<stage>", () => {
-    expect(branchNameFor("github.com/x/y.Fn", 1)).toBe("rea/fn-github-com-x-y-fn-s1");
-    expect(branchNameFor("github.com/x/y.Fn", 2)).toBe("rea/fn-github-com-x-y-fn-s2");
+  test("branch names are rea/fn-<slug>-<hash8>-s<stage> (F5 digest)", () => {
+    const h = createHash("sha256").update("github.com/x/y.Fn").digest("hex").slice(0, 8);
+    expect(branchNameFor("github.com/x/y.Fn", 1)).toBe(`rea/fn-github-com-x-y-fn-${h}-s1`);
+    expect(branchNameFor("github.com/x/y.Fn", 2)).toBe(`rea/fn-github-com-x-y-fn-${h}-s2`);
     expect(() => branchNameFor("x", 3)).toThrow();
   });
 });
@@ -280,7 +281,8 @@ describe("worktree lifecycle on a temp git repo", () => {
     await createWorktree(repo, wt, "rea/fn-orphan-s1");
     rmSync(wt, { recursive: true, force: true });
     const pruned = await pruneOrphanWorktrees(repo);
-    expect(Array.isArray(pruned)).toBe(true);
+    // F23: exact disappeared path (before/after porcelain comparison).
+    expect(pruned).toEqual([wt]);
   }, 30_000);
 });
 
@@ -372,7 +374,9 @@ describe("assembleBundle — content addressing, visibility, no-source", () => {
     expect(prompt).toContain("gate boom");
     expect(prompt).toContain("loop variable");
 
-    // Consumed exactly once: second assembly has no comments.
+    // F2: assembly alone no longer consumes — confirm via the handle,
+    // then a second assembly has no comments (consumed exactly once).
+    bundle.consumeComments();
     const again = assembleBundle(reaDb, cardId, worktreePath, config, { now: TS });
     const task2 = JSON.parse(readFileSync(again.taskJsonPath, "utf8")) as {
       feedback?: { diff_comments?: unknown[] };
@@ -401,3 +405,227 @@ describe("assembleBundle — content addressing, visibility, no-source", () => {
     expect(bundleText).not.toContain("leak.go");
   }, 30_000);
 });
+
+// ---------------------------------------------------------------------------
+// PR1 fix W2 regressions (assembler deferred consumption, hashed paths,
+// untracked diff, fail-closed exclude)
+// ---------------------------------------------------------------------------
+
+import { createHash as sha2 } from "node:crypto";
+import { targetFilePathFor } from "../src/context/assembler";
+import { insertCallEdge, insertSymbol } from "../src/db/queries";
+
+describe("PR1 W2 — bundle deferred comment consumption (F2)", () => {
+  test("assembleBundle does NOT consume; consumeComments() stamps once", async () => {
+    const { cardId, worktreePath } = seedBoard();
+    insertDiffComment(reaDb, {
+      id: "c-w2-1",
+      card_id: cardId,
+      file_path: "out.go",
+      line_no: 3,
+      body: "deferred consumption body",
+      created_at: TS,
+    });
+    const repo = await makeRepo();
+    await createWorktree(repo, worktreePath, "rea/fn-hello-s1");
+
+    const bundle = assembleBundle(reaDb, cardId, worktreePath, config, { now: TS });
+    expect(bundle.pendingCommentIds).toEqual(["c-w2-1"]);
+
+    // NOT consumed by assembly alone (PR1#2) — only by the handle.
+    const before = reaDb.db
+      .prepare("SELECT consumed_at FROM diff_comments WHERE id = ?")
+      .get("c-w2-1") as { consumed_at: string | null };
+    expect(before.consumed_at).toBeNull();
+
+    // The comment IS in the bundle (folded in, just not stamped).
+    const task = JSON.parse(readFileSync(bundle.taskJsonPath, "utf8")) as {
+      feedback?: { diff_comments?: Array<{ body: string }> };
+    };
+    expect(task.feedback?.diff_comments?.[0]?.body).toContain("deferred consumption body");
+
+    bundle.consumeComments();
+    const after = reaDb.db
+      .prepare("SELECT consumed_at FROM diff_comments WHERE id = ?")
+      .get("c-w2-1") as { consumed_at: string | null };
+    expect(after.consumed_at).toBe(TS);
+
+    // Idempotent: a second confirm is a no-op (still consumed once).
+    bundle.consumeComments();
+    const twice = reaDb.db
+      .prepare("SELECT COUNT(*) AS n FROM diff_comments WHERE id = ? AND consumed_at IS NOT NULL")
+      .get("c-w2-1") as { n: number };
+    expect(twice.n).toBe(1);
+  }, 30_000);
+});
+
+describe("PR1 W2 — Stage-2 own approved report (F3) + hashed target path (F4)", () => {
+  test("stage2 bundle carries own_approved_report; callees stay callees-only", async () => {
+    const { worktreePath } = seedBoard();
+    // Leaf logical with NO callees: own report must still appear.
+    insertSymbol(reaDb, {
+      project_id: "p1",
+      logical_function_id: "lf-1",
+      kind: "function",
+      canonical_name: "yFnApproved",
+      c_signature: "int yFnApproved(void)",
+      summary: "approved leaf summary",
+      confidence: 0.9,
+      updated_at: TS,
+    });
+    reaDb.db.prepare("UPDATE cards SET stage = 2 WHERE id = ?").run("lf-1:s1");
+    const repo = await makeRepo();
+    await createWorktree(repo, worktreePath, "rea/fn-hello-s1");
+    const bundle = assembleBundle(reaDb, "lf-1:s1", worktreePath, config, { now: TS });
+    const task = JSON.parse(readFileSync(bundle.taskJsonPath, "utf8")) as {
+      own_approved_report?: { canonical_name: string; c_signature: string; summary: string };
+      approved_callees: unknown[];
+      output_contract: { target_file_path: string };
+    };
+    expect(task.own_approved_report?.canonical_name).toBe("yFnApproved");
+    expect(task.own_approved_report?.summary).toContain("approved leaf summary");
+    expect(task.approved_callees).toEqual([]);
+
+    // Target path carries the stable canonical digest (F4).
+    const digest = sha2("sha256").update("github.com/x/y.Fn").digest("hex").slice(0, 8);
+    expect(task.output_contract.target_file_path).toBe(`github-com-x-y-fn-${digest}.go`);
+    const prompt = readFileSync(bundle.promptPath, "utf8");
+    expect(prompt).toContain("Own approved Stage-1 report (this function)");
+    expect(prompt).toContain("yFnApproved");
+  }, 30_000);
+
+  test("pkg.Foo vs pkg.foo → distinct target paths (F4)", () => {
+    const a = targetFilePathFor("pkg.Foo", "lf-a", "go");
+    const b = targetFilePathFor("pkg.foo", "lf-b", "go");
+    expect(a).not.toBe(b);
+    expect(a.endsWith(".go")).toBe(true);
+    expect(b.endsWith(".go")).toBe(true);
+    // Same key → same path (stable).
+    expect(targetFilePathFor("pkg.Foo", "lf-a", "go")).toBe(a);
+  });
+});
+
+describe("PR1 W2 — callee join resolves callees (F1)", () => {
+  test("joined query returns the direct callee logical of the caller", () => {
+    const { cardId, worktreePath } = seedBoard();
+    // Callee logical lf-2 + approved symbol; edge lf-1(0x401000) -> lf-2(0x402000).
+    insertLogicalFunction(reaDb, {
+      id: "lf-2",
+      project_id: "p1",
+      canonical_key: "github.com/x/y.Gn",
+      display_name: "Gn",
+      origin: "own",
+    });
+    insertFunctionInstance(reaDb, {
+      binary_id: "b-linux",
+      address: "0x402000",
+      ghidra_name: "yGn",
+      go_symbol: "github.com/x/y.Gn",
+      decompiled_c: "int yGn(void) { return 2; }",
+      disassembly: "00402000: ret\n",
+      strings_json: "[]",
+    });
+    addMember(reaDb, {
+      project_id: "p1",
+      logical_function_id: "lf-2",
+      binary_id: "b-linux",
+      address: "0x402000",
+    });
+    insertCallEdge(reaDb, "b-linux", "0x401000", "0x402000");
+    insertSymbol(reaDb, {
+      project_id: "p1",
+      logical_function_id: "lf-2",
+      kind: "function",
+      canonical_name: "yGn",
+      c_signature: "int yGn(void)",
+      summary: "callee",
+      confidence: 1,
+      updated_at: TS,
+    });
+    return (async () => {
+      const repo = await makeRepo();
+      await createWorktree(repo, worktreePath, "rea/fn-hello-s1");
+      const bundle = assembleBundle(reaDb, cardId, worktreePath, config, { now: TS });
+      const task = JSON.parse(readFileSync(bundle.taskJsonPath, "utf8")) as {
+        approved_callees: Array<{ logical_function_id: string; canonical_name: string }>;
+      };
+      expect(task.approved_callees.map((c) => c.logical_function_id)).toEqual(["lf-2"]);
+      expect(task.approved_callees[0]?.canonical_name).toBe("yGn");
+    })();
+  }, 30_000);
+});
+
+describe("PR1 W2 — worktree diff/prune/branch (F5/F6/F7/F23)", () => {
+  test("branch names carry the symbol digest; pkg.Foo != pkg.foo", () => {
+    const h = (s: string) => sha2("sha256").update(s).digest("hex").slice(0, 8);
+    expect(branchNameFor("pkg.Foo", 1)).toBe(`rea/fn-pkg-foo-${h("pkg.Foo")}-s1`);
+    expect(branchNameFor("pkg.foo", 1)).toBe(`rea/fn-pkg-foo-${h("pkg.foo")}-s1`);
+    expect(branchNameFor("pkg.Foo", 1)).not.toBe(branchNameFor("pkg.foo", 1));
+    expect(branchNameFor("github.com/x/y.Fn", 2)).toBe(
+      `rea/fn-github-com-x-y-fn-${h("github.com/x/y.Fn")}-s2`,
+    );
+  });
+
+  test("getWorktreeDiff includes untracked additions without mutating the index", async () => {
+    const repo = await makeRepo();
+    const wt = join(tmp, "worktrees", "card-w2diff");
+    await createWorktree(repo, wt, "rea/fn-untracked-s1");
+    writeFileSync(join(wt, "brand-new.txt"), "untracked content marker\n", "utf8");
+    const diff = await getWorktreeDiff(wt);
+    expect(diff).toContain("brand-new.txt");
+    expect(diff).toContain("untracked content marker");
+    // Index untouched: the file is still untracked afterwards.
+    expect(await describeStatus(wt)).toContain("?? brand-new.txt");
+    // Tracked change still present alongside.
+    writeFileSync(join(wt, "hello.txt"), "tracked change marker\n", "utf8");
+    const diff2 = await getWorktreeDiff(wt);
+    expect(diff2).toContain("tracked change marker");
+    expect(diff2).toContain("untracked content marker");
+  }, 30_000);
+
+  test("prune returns exactly the disappeared path; registration gone (F7/F23)", async () => {
+    const repo = await makeRepo();
+    const wt = join(tmp, "worktrees", "card-w2prune");
+    await createWorktree(repo, wt, "rea/fn-prune-s1");
+    rmSync(wt, { recursive: true, force: true });
+    const pruned = await pruneOrphanWorktrees(repo);
+    expect(pruned).toEqual([wt]);
+    const listed = await (async () => {
+      const proc = Bun.spawn(["git", "-C", repo, "worktree", "list", "--porcelain"], {
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+      });
+      const out = await new Response(proc.stdout).text();
+      const code = await proc.exited;
+      if (code !== 0) throw new Error(`worktree list failed (${code})`);
+      return out;
+    })();
+    expect(listed).not.toContain(wt);
+  }, 30_000);
+
+  test("run() helper surfaces git failures with exit code (F23)", async () => {
+    await run(["git", "-C", join(tmp, "repo"), "status"]).catch(() => undefined);
+    // Deliberately failing git argv must reject with the exit code in the message.
+    let msg = "";
+    try {
+      await run(["git", "-C", join(tmp, "definitely-missing"), "status"]);
+    } catch (e) {
+      msg = e instanceof Error ? e.message : String(e);
+    }
+    expect(msg).toMatch(/failed \(\d+\)/);
+  }, 30_000);
+});
+
+/** Porcelain status helper for the diff test (asserts exit 0). */
+async function describeStatus(wt: string): Promise<string> {
+  const proc = Bun.spawn(["git", "-C", wt, "status", "--porcelain"], {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const out = await new Response(proc.stdout).text();
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`git status failed (${code}) in ${wt}`);
+  return out;
+}

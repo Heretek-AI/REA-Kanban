@@ -13,12 +13,13 @@ import type { Dispatcher } from "../dispatch/runner";
 import {
   getWorktreeDiff,
   isInsideWorkTree,
+  isWorktreeDirty,
   mergeWorktreeBranch,
   removeWorktree,
 } from "../git/worktree";
 import { importProject, type ProjectImportReport } from "../rea/importer";
 import { CARD_STATUSES, canStart, transitionCard } from "../scheduler/state-machine";
-import { approveCardProposals } from "../symbols/registry";
+import { approveCardProposals, rejectCardProposals } from "../symbols/registry";
 
 /**
  * REST routes for the M8 board server (spec §7 M8.1, §4 D19).
@@ -48,6 +49,27 @@ import { approveCardProposals } from "../symbols/registry";
  * endpoint is only practical for small fixtures; production-scale
  * imports belong in `src/cli.ts import` (or a future async-job
  * endpoint). The hook exists so tests can inject an offline override.
+ *
+ * PR1 remediation notes (append-only; M8/M9 shapes preserved where
+ * noted):
+ * - Import validates/creates the target git repo BEFORE registering
+ *   the project row, and rolls the row back on runner failure, so a
+ *   same-id retry never 409s forever (findings #12/#13/#20).
+ * - Card detail/diff expose `committedDiff` (branch vs merge-base —
+ *   the merged content) separately from `uncommittedDiff` (worktree
+ *   vs HEAD); legacy `diff` keeps the committed text (#11).
+ * - Approve guards `in_review` at HTTP admission (#14), refuses a
+ *   dirty worktree before merging (#10), orders merge → promote →
+ *   remove so a promotion failure never loses the worktree (#15),
+ *   requires durable merge proof when the recorded branch is gone
+ *   (#16), and re-checks `in_review` inside the same transaction as
+ *   promotion via the registry's `requireStatus` guard (#17 — the
+ *   registry re-check is W1's lane; routes re-reads here too).
+ * - Run admission rejects non-startable statuses synchronously (#22)
+ *   and broadcasts `run_started` only after the dispatch claim lands
+ *   (#35; no dispatch hook exists yet — see the claim-confirm poll).
+ * - Approval broadcasts `board_invalidate` so dependent unlocks the
+ *   registry returned only as a count reach every client (#27).
  */
 
 export type BoardEvent =
@@ -74,6 +96,13 @@ export type BoardEvent =
       projectId: string;
       attemptNo: number;
       event: unknown;
+    }
+  | {
+      type: "board_invalidate";
+      projectId: string;
+      reason: string;
+      cardId?: string;
+      at: string;
     };
 
 export interface ImportBinarySpec {
@@ -214,7 +243,11 @@ function routeCacheFor(reaDb: ReaDb): RouteCache {
        JOIN function_instances fi ON fi.binary_id = lm.binary_id AND fi.address = lm.address
        WHERE lm.project_id = ? ORDER BY lm.logical_function_id, fi.binary_id, fi.address`,
     ),
-    graphEdges: db.prepare("SELECT binary_id, caller_address, callee_address FROM call_edges"),
+    graphEdges: db.prepare(
+      `SELECT ce.binary_id, ce.caller_address, ce.callee_address
+       FROM call_edges ce JOIN binaries b ON b.id = ce.binary_id
+       WHERE b.project_id = ?`,
+    ),
     proposalsByCard: db.prepare(
       "SELECT * FROM symbol_proposals WHERE card_id = ? ORDER BY created_at, id",
     ),
@@ -281,6 +314,64 @@ function listProjects(ctx: RouteContext): Response {
   return json(payload);
 }
 
+/** Run one git argv through Bun.spawn resolution (validation helpers). */
+async function gitArgvOnce(
+  argv: string[],
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { exitCode: await proc.exited, stdout, stderr };
+}
+
+/**
+ * Ensure `targetRepoPath` is a git repository with a HEAD commit
+ * BEFORE the project row is registered (#12): an existing repo with
+ * HEAD passes untouched; anything else is initialized (`git init` +
+ * an empty initial commit with gpgsign off). Failures throw and the
+ * caller maps them to a JSON error — no project row is created.
+ */
+async function ensureGitReadyTargetRepo(targetRepoPath: string): Promise<void> {
+  mkdirSync(targetRepoPath, { recursive: true });
+  const inside = await gitArgvOnce([
+    "git",
+    "-C",
+    targetRepoPath,
+    "rev-parse",
+    "--is-inside-work-tree",
+  ]);
+  if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
+    const init = await gitArgvOnce(["git", "init", "--quiet", targetRepoPath]);
+    if (init.exitCode !== 0) {
+      throw new Error(
+        `import: cannot initialize target repo at ${targetRepoPath}: ${init.stderr.trim()}`,
+      );
+    }
+  }
+  const head = await gitArgvOnce(["git", "-C", targetRepoPath, "rev-parse", "--verify", "HEAD"]);
+  if (head.exitCode === 0) return;
+  await gitArgvOnce(["git", "-C", targetRepoPath, "config", "user.email", "rea-kanban@localhost"]);
+  await gitArgvOnce(["git", "-C", targetRepoPath, "config", "user.name", "REA-Kanban"]);
+  await gitArgvOnce(["git", "-C", targetRepoPath, "config", "commit.gpgsign", "false"]);
+  const commit = await gitArgvOnce([
+    "git",
+    "-C",
+    targetRepoPath,
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "rea-kanban: initial commit (empty target repo seed)",
+  ]);
+  if (commit.exitCode !== 0) {
+    throw new Error(
+      `import: cannot create initial commit in target repo ${targetRepoPath}: ${commit.stderr.trim()}`,
+    );
+  }
+}
+
 async function importProjectHandler(ctx: RouteContext, req: Request): Promise<Response> {
   const parsed = await readBody(req);
   if (!parsed.ok || !isRecord(parsed.value))
@@ -317,7 +408,14 @@ async function importProjectHandler(ctx: RouteContext, req: Request): Promise<Re
     typeof body.targetRepoPath === "string" && body.targetRepoPath.length > 0
       ? body.targetRepoPath
       : join(ctx.config.dataDir, "targets", projectId);
-  mkdirSync(targetRepoPath, { recursive: true });
+  // Git-ready validation/creation BEFORE the project row (#12/#20):
+  // a target that cannot become a repo with HEAD is a JSON error and
+  // leaves no residue row behind.
+  try {
+    await ensureGitReadyTargetRepo(targetRepoPath);
+  } catch (cause) {
+    return classifiedError(cause);
+  }
   try {
     insertProject(ctx.db, {
       id: projectId,
@@ -342,6 +440,15 @@ async function importProjectHandler(ctx: RouteContext, req: Request): Promise<Re
     );
     return json({ projectId, report }, 201);
   } catch (cause) {
+    // Roll back the registration (#13): per-importer transactions
+    // already rolled back their own rows; the project row is the
+    // residue that would make every same-id retry 409 forever.
+    // `DELETE` cascades (foreign_keys=ON) to any partial rows.
+    try {
+      ctx.db.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
+    } catch {
+      // best-effort rollback; the original error is what matters
+    }
     return classifiedError(cause);
   }
 }
@@ -463,7 +570,7 @@ function graphForProject(ctx: RouteContext, projectId: string, url: URL): Respon
       logicalOfInstance.set(`${row.binary_id}|${row.address}`, row.logical_function_id);
     }
   }
-  const edgeRows = cache.graphEdges.all() as Array<{
+  const edgeRows = cache.graphEdges.all(projectId) as Array<{
     binary_id: string;
     caller_address: string;
     callee_address: string;
@@ -575,13 +682,20 @@ async function cardDetail(ctx: RouteContext, cardId: string): Promise<Response> 
     }
   }
   let diff = "";
+  let committedDiff = "";
+  let uncommittedDiff = "";
   if (
     card.worktree_path !== null &&
     card.worktree_path.length > 0 &&
     existsSync(card.worktree_path)
   ) {
     try {
-      diff = await getWorktreeDiff(card.worktree_path);
+      const pair = await worktreeDiffPair(card.worktree_path, card.branch_name);
+      committedDiff = pair.committed;
+      uncommittedDiff = pair.uncommitted;
+      // Compat (#11): legacy `diff` now carries the COMMITTED branch
+      // content (what approval would merge), not worktree-vs-HEAD.
+      diff = committedDiff;
     } catch {
       diff = "";
     }
@@ -612,6 +726,8 @@ async function cardDetail(ctx: RouteContext, cardId: string): Promise<Response> 
     },
     instances,
     diff,
+    committedDiff,
+    uncommittedDiff,
     proposals,
     gate: lastGate,
     attempts,
@@ -633,13 +749,18 @@ async function diffForCard(ctx: RouteContext, cardId: string): Promise<Response>
   const card = getCard(ctx.db, cardId);
   if (card === null) return error(`unknown card: ${cardId}`, 404);
   let diff = "";
+  let committedDiff = "";
+  let uncommittedDiff = "";
   if (
     card.worktree_path !== null &&
     card.worktree_path.length > 0 &&
     existsSync(card.worktree_path)
   ) {
     try {
-      diff = await getWorktreeDiff(card.worktree_path);
+      const pair = await worktreeDiffPair(card.worktree_path, card.branch_name);
+      committedDiff = pair.committed;
+      uncommittedDiff = pair.uncommitted;
+      diff = committedDiff;
     } catch {
       diff = "";
     }
@@ -656,7 +777,16 @@ async function diffForCard(ctx: RouteContext, cardId: string): Promise<Response>
     }
   }
   const obligations = getObligationsByCard(ctx.db, cardId);
-  return json({ cardId, diff, proposals, gate: lastGate, attempts, obligations });
+  return json({
+    cardId,
+    diff,
+    committedDiff,
+    uncommittedDiff,
+    proposals,
+    gate: lastGate,
+    attempts,
+    obligations,
+  });
 }
 
 /**
@@ -703,21 +833,59 @@ async function refExists(repoPath: string, ref: string): Promise<boolean> {
 }
 
 /**
- * D14 completion for POST approve: merge the card branch into the
- * target repo, then remove its worktree (force — merged work is
- * about to be deleted; the merge already preserved it). Returns a
- * summary merged into the approve response; `worktree.path` is null
- * when no worktree existed (Stage-1 cards carry no branch content —
- * approve is still atomic promotion+export per M5).
- *
- * Ordering (documented): obligations pre-check → merge → M5 atomic
- * promotion → worktree removal. A merge failure therefore leaves the
- * card in `in_review` untouched (never half-approved); a post-merge
- * promotion failure (only a race past the pre-check) leaves the merge
- * in place but un-promoted — the operator re-approves to finish (UI
- * surfaces the error). Never force-merges; never discards work.
+ * Committed-vs-uncommitted diff pair for a card worktree (#11):
+ * `committed` is the branch content vs its merge-base with HEAD
+ * (exactly what approval would merge); `uncommitted` is the
+ * worktree-vs-HEAD diff (staged+unstaged edits, Stage-2 artifact
+ * writers produce these pre-commit). `{committed:"",uncommitted}`
+ * when the branch is missing/unresolvable (Stage-1 shape).
  */
-async function mergeAndCleanupWorktree(
+async function worktreeDiffPair(
+  worktreePath: string,
+  branchName: string | null,
+): Promise<{ committed: string; uncommitted: string }> {
+  const uncommitted = await getWorktreeDiff(worktreePath);
+  let committed = "";
+  if (branchName !== null && branchName.length > 0) {
+    const mb = await gitArgv(["git", "-C", worktreePath, "merge-base", "HEAD", branchName]);
+    if (mb.exitCode === 0) {
+      const base = mb.stdout.trim();
+      if (base.length > 0) {
+        const d = await gitArgv(["git", "-C", worktreePath, "diff", base, branchName]);
+        if (d.exitCode === 0) committed = d.stdout;
+      }
+    }
+  }
+  return { committed, uncommitted };
+}
+
+/** True when `sha` is an ancestor of (or equal to) `ref` in `repoPath`. */
+async function isAncestor(repoPath: string, sha: string, ref: string): Promise<boolean> {
+  const result = await gitArgv(["git", "-C", repoPath, "merge-base", "--is-ancestor", sha, ref]);
+  return result.exitCode === 0;
+}
+
+/**
+ * D14 completion for POST approve (PR1 ordering: merge → promote →
+ * remove; findings #10/#15/#16):
+ * 1. Refuse a dirty worktree BEFORE merging — uncommitted edits are
+ *    never silently force-removed (dispatch commits the Stage-2
+ *    artifact; see W1/W2 contract note in docs/NOTES.md).
+ * 2. Merge the card branch into the target repo (refuses dirty main
+ *    trees / conflicts without touching the card).
+ * 3. Promotion happens in the caller, still inside this request.
+ * 4. Only after promotion does the caller remove the worktree
+ *    (non-forced; the branch is deleted only once merged).
+ * A promotion failure between (2) and (4) therefore leaves the
+ * merge in place AND the worktree intact for a clean retry:
+ * re-approval sees the branch already merged (`mergedCommit`
+ * ancestor proof) and skips the merge. When the recorded branch is
+ * gone, approval requires durable proof the reviewed commit landed
+ * (`mergedCommit` ancestor of HEAD) — `merged:false` never promotes
+ * silently (#16). Stage-1 cards with no worktree keep the
+ * promotion-only path (explicitly not an error).
+ */
+async function mergeCardBranch(
   ctx: RouteContext,
   before: NonNullable<ReturnType<typeof getCard>>,
 ): Promise<{
@@ -725,6 +893,8 @@ async function mergeAndCleanupWorktree(
   mergeSha: string | null;
   worktreePath: string | null;
   branchName: string | null;
+  /** Durable merge proof (the merge commit sha) for retry/resume. */
+  mergedCommit: string | null;
 }> {
   const project = getProject(ctx.db, before.project_id);
   if (project === null) {
@@ -734,25 +904,102 @@ async function mergeAndCleanupWorktree(
   if (before.worktree_path === null && !existsSync(worktreePath)) {
     // No worktree ever existed for this card (direct registry approve):
     // nothing to merge or remove — explicitly not an error.
-    return { merged: false, mergeSha: null, worktreePath: null, branchName: null };
+    return {
+      merged: false,
+      mergeSha: null,
+      worktreePath: null,
+      branchName: null,
+      mergedCommit: null,
+    };
+  }
+  // (#10) Dirty check BEFORE any merge: uncommitted edits must be
+  // committed by the operator/dispatch before approval can proceed.
+  if (existsSync(worktreePath) && (await isInsideWorkTree(worktreePath).catch(() => false))) {
+    if (await isWorktreeDirty(worktreePath).catch(() => true)) {
+      throw new Error(
+        `approve: refusing to merge — worktree ${worktreePath} has uncommitted changes (commit or stash them first; approval never discards edits)`,
+      );
+    }
   }
   if (!(await refExists(project.target_repo_path, branchName))) {
-    return { merged: false, mergeSha: null, worktreePath: null, branchName: null };
+    // (#16) Recorded branch missing: only durable proof counts — a
+    // recorded merged commit that is already an ancestor of HEAD.
+    const recorded = (before as { merged_commit?: string | null }).merged_commit ?? null;
+    if (recorded !== null && recorded.length > 0) {
+      if (await isAncestor(project.target_repo_path, recorded, "HEAD")) {
+        return {
+          merged: true,
+          mergeSha: recorded,
+          worktreePath: null,
+          branchName: null,
+          mergedCommit: recorded,
+        };
+      }
+    }
+    throw new Error(
+      `approve: refusing to promote — recorded branch ${branchName} no longer exists and there is no durable proof the reviewed commit landed (merge will not silently promote)`,
+    );
+  }
+  // Already-merged retry (#15): branch tip already contained in HEAD
+  // (a prior approval merged it but promotion failed) — skip merge.
+  const tip = await gitArgv(["git", "-C", project.target_repo_path, "rev-parse", branchName]);
+  const tipSha = tip.exitCode === 0 ? tip.stdout.trim() : null;
+  if (
+    tipSha !== null &&
+    tipSha.length > 0 &&
+    (await isAncestor(project.target_repo_path, tipSha, "HEAD"))
+  ) {
+    return {
+      merged: true,
+      mergeSha: tipSha,
+      worktreePath,
+      branchName,
+      mergedCommit: tipSha,
+    };
   }
   const merge = await mergeWorktreeBranch(project.target_repo_path, branchName);
-  const inside = await isInsideWorkTree(worktreePath).catch(() => false);
-  if (inside) {
-    await removeWorktree(project.target_repo_path, worktreePath, branchName, {
-      force: true,
-      deleteBranch: true,
-    });
-  }
-  return { merged: true, mergeSha: merge.mergeSha, worktreePath, branchName };
+  return {
+    merged: true,
+    mergeSha: merge.mergeSha,
+    worktreePath,
+    branchName,
+    mergedCommit: merge.mergeSha,
+  };
+}
+
+/**
+ * Post-promotion cleanup (#15): remove the worktree (never forced —
+ * the merge is durable and the tree was proven clean before it) and
+ * delete the merged branch. Failures here do not un-approve the card
+ * (the merge is already in) — the caller logs and continues.
+ */
+async function removeMergedWorktree(
+  ctx: RouteContext,
+  before: NonNullable<ReturnType<typeof getCard>>,
+  info: { worktreePath: string | null; branchName: string | null },
+): Promise<void> {
+  if (info.worktreePath === null || info.branchName === null) return;
+  const project = getProject(ctx.db, before.project_id);
+  if (project === null) return;
+  const inside = await isInsideWorkTree(info.worktreePath).catch(() => false);
+  if (!inside) return;
+  await removeWorktree(project.target_repo_path, info.worktreePath, info.branchName, {
+    force: false,
+    deleteBranch: true,
+  }).catch(() => undefined);
 }
 
 async function runCardHandler(ctx: RouteContext, cardId: string, req: Request): Promise<Response> {
   const parsed = await readBody(req).catch(() => ({ ok: false as const }));
-  const body = parsed.ok && isRecord(parsed.value) ? parsed.value : {};
+  // (#19) Empty body = defaults; malformed/non-object JSON = 400 BEFORE
+  // any mutation (never silently coerce to {}).
+  if (!parsed.ok) {
+    return error("invalid_json: malformed JSON body", 400);
+  }
+  if (parsed.value !== undefined && parsed.value !== null && !isRecord(parsed.value)) {
+    return error("invalid_json: object body required", 400);
+  }
+  const body = isRecord(parsed.value) ? parsed.value : {};
   const agentRaw = body.agent;
   const agent =
     agentRaw === undefined
@@ -768,6 +1015,23 @@ async function runCardHandler(ctx: RouteContext, cardId: string, req: Request): 
   const before = getCard(ctx.db, cardId);
   if (before === null) return error(`unknown card: ${cardId}`, 404);
   const projectId = before.project_id;
+  // (#22) Eligibility at admission: only startable statuses may run —
+  // a blocked/in_review/approved/parked card never returns a 202
+  // `started:true` lie. Mirrors the dispatch STARTABLE set
+  // (ready/gate_failed/stale); the dispatch re-checks inside.
+  const STARTABLE = new Set(["ready", "gate_failed", "stale"]);
+  if (!STARTABLE.has(before.status)) {
+    return json(
+      {
+        started: false,
+        cardId,
+        projectId,
+        outcome: "illegal_start",
+        error: `illegal_start: card ${cardId} is ${before.status} (startable: ready, gate_failed, stale)`,
+      },
+      409,
+    );
+  }
   // Synchronous at-capacity answer: when the dispatcher would refuse
   // before touching the card, return 409 now instead of 202. The
   // dispatch itself re-evaluates `canStart` at entry, so a slot that
@@ -788,20 +1052,41 @@ async function runCardHandler(ctx: RouteContext, cardId: string, req: Request): 
   }
   const startedAt = new Date().toISOString();
   const agentName = agent ?? ctx.config.defaultAgent;
-  ctx.broadcastBoard(projectId, {
-    type: "run_started",
-    cardId,
-    projectId,
-    agent: agentName,
-    at: startedAt,
-  });
-  ctx.broadcastCard(cardId, {
-    type: "run_started",
-    cardId,
-    projectId,
-    agent: agentName,
-    at: startedAt,
-  });
+  // (#35) `run_started` is broadcast only after the dispatch claim to
+  // `in_progress` is confirmed. Dispatch exposes no onClaim hook yet
+  // (W2 lane — see docs/NOTES.md coordination note), so routes
+  // confirms the claim with a short bounded poll of the card row;
+  // if the claim never lands, `run_finished` (at_capacity/error)
+  // reports it instead — never a premature run_started.
+  const broadcastRunStarted = (): void => {
+    ctx.broadcastBoard(projectId, {
+      type: "run_started",
+      cardId,
+      projectId,
+      agent: agentName,
+      at: startedAt,
+    });
+    ctx.broadcastCard(cardId, {
+      type: "run_started",
+      cardId,
+      projectId,
+      agent: agentName,
+      at: startedAt,
+    });
+  };
+  const runStartedP = (async (): Promise<void> => {
+    for (let i = 0; i < 40; i++) {
+      const now = getCard(ctx.db, cardId);
+      if (now !== null && now.status === "in_progress") {
+        broadcastRunStarted();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    // Claim never landed inside the bound: the dispatch outcome will
+    // surface via run_finished; do not fabricate run_started.
+  })();
+  void runStartedP;
   // Fire-and-forget: the outcome resolves over WS (card_transition +
   // run_finished) and the attempt rows. `.catch` keeps an unexpected
   // throw from becoming an unhandled rejection. The at-capacity race
@@ -887,24 +1172,40 @@ async function approveCardHandler(
   req: Request,
 ): Promise<Response> {
   const parsed = await readBody(req).catch(() => ({ ok: false as const }));
-  const body = parsed.ok && isRecord(parsed.value) ? parsed.value : {};
+  // (#19) Empty body = defaults; malformed/non-object JSON = 400 BEFORE
+  // any mutation.
+  if (!parsed.ok) {
+    return error("invalid_json: malformed JSON body", 400);
+  }
+  if (parsed.value !== undefined && parsed.value !== null && !isRecord(parsed.value)) {
+    return error("invalid_json: object body required", 400);
+  }
+  const body = isRecord(parsed.value) ? parsed.value : {};
   const overrideRaw = body.overrideReason;
   if (overrideRaw !== undefined && typeof overrideRaw !== "string") {
     return error("bad_request: overrideReason must be a string", 400);
   }
   const before = getCard(ctx.db, cardId);
   if (before === null) return error(`unknown card: ${cardId}`, 404);
+  // (#14) HTTP admission guard: only `in_review` cards may be approved
+  // over HTTP — checked BEFORE any obligations/git/registry work so a
+  // ready+pending card can never be silently promoted by a 200.
+  // (Direct registry callers keep their current behavior — W1 lane.)
+  if (before.status !== "in_review") {
+    return error(
+      `conflict: approve requires status in_review (card ${cardId} is ${before.status})`,
+      409,
+    );
+  }
   try {
-    // D14 ordering: obligations pre-check FIRST (a 409 here leaves the
-    // card, symbols, exports, and worktree completely untouched —
-    // the registry re-checks inside its transaction as defense in
-    // depth), then merge the card branch (refuses dirty/conflict main
-    // trees without touching the card), then the M5 atomic
-    // promotion+export+unlock, then worktree removal. A race between
-    // the pre-check and the registry check is the only way promotion
-    // can throw after the merge; re-approving then finishes cleanly
-    // (the merge is already up to date). `merged`/`worktree`
-    // summarize what actually happened.
+    // D14 ordering (PR1 #10/#15/#17): obligations pre-check FIRST (a
+    // 409 here leaves the card, symbols, exports, and worktree
+    // completely untouched — the registry re-checks inside its
+    // transaction as defense in depth), then dirty-check + merge the
+    // card branch, then the M5 atomic promotion+export+unlock, and
+    // ONLY THEN remove the worktree (non-forced). A promotion failure
+    // after the merge leaves the worktree in place; re-approval
+    // detects the already-merged branch and finishes cleanly.
     const hasOverride = overrideRaw !== undefined && overrideRaw.length > 0;
     if (!hasOverride) {
       const blocking = getObligationsByCard(ctx.db, cardId).filter((o) => o.status !== "satisfied");
@@ -916,12 +1217,29 @@ async function approveCardHandler(
         );
       }
     }
-    const worktree = await mergeAndCleanupWorktree(ctx, before);
+    const worktree = await mergeCardBranch(ctx, before);
+    // (#17) Reject-during-approval race: re-read the status
+    // immediately before promotion — if a reject landed first, it
+    // wins and this approval aborts before the registry transaction.
+    // The registry's own `requireStatus` guard (W1 lane) re-checks
+    // again inside its transaction; both layers are defense in depth.
+    const reread = getCard(ctx.db, cardId);
+    if (reread === null || reread.status !== "in_review") {
+      return error(
+        `conflict: approve aborted — card ${cardId} left in_review (${reread?.status ?? "unknown"}) during approval; a reject won the race`,
+        409,
+      );
+    }
     const summary = approveCardProposals(
       ctx.db,
       cardId,
-      overrideRaw !== undefined && overrideRaw.length > 0 ? { overrideReason: overrideRaw } : {},
+      overrideRaw !== undefined && overrideRaw.length > 0
+        ? { overrideReason: overrideRaw, requireStatus: "in_review" }
+        : { requireStatus: "in_review" },
     );
+    // (#15) Cleanup AFTER promotion: the merge is durable, so a
+    // cleanup failure never un-approves — retry detects merged state.
+    await removeMergedWorktree(ctx, before, worktree);
     const after = getCard(ctx.db, cardId);
     const from = before.status;
     const to = after?.status ?? from;
@@ -936,6 +1254,18 @@ async function approveCardHandler(
       };
       ctx.broadcastBoard(before.project_id, event);
       ctx.broadcastCard(cardId, event);
+    }
+    // (#27) Dependent unlocks/stales are returned by the registry only
+    // as counts; clients cannot reconstruct which cards moved, so an
+    // approval that unlocked/staled anything invalidates the board.
+    if (summary.unblocked > 0 || summary.staledLogicalIds.length > 0) {
+      ctx.broadcastBoard(before.project_id, {
+        type: "board_invalidate",
+        projectId: before.project_id,
+        reason: "approval_unlock",
+        cardId,
+        at: new Date().toISOString(),
+      });
     }
     return json({ from, to, worktree, ...summary });
   } catch (cause) {
@@ -958,18 +1288,27 @@ async function rejectCardHandler(
   const before = getCard(ctx.db, cardId);
   if (before === null) return error(`unknown card: ${cardId}`, 404);
   try {
-    const row = transitionCard(ctx.db, cardId, "ready", { reviewerNote: note });
+    // PR1 wiring (orchestrator): expectedFrom guards source status inside
+    // the transition txn (W3 #24); rejectCardProposals supersedes pending
+    // proposals + resets obligations so a corrected submission cannot
+    // promote the rejected attempt alongside it (W1 #2). Both run before
+    // the broadcast so a thrown guard leaves proposals untouched.
+    const row = transitionCard(ctx.db, cardId, "ready", {
+      reviewerNote: note,
+      expectedFrom: "in_review",
+    });
+    rejectCardProposals(ctx.db, cardId);
     const event: BoardEvent = {
       type: "card_transition",
       cardId,
       projectId: row.project_id,
-      from: "in_review",
+      from: before.status,
       to: row.status,
       at: new Date().toISOString(),
     };
     ctx.broadcastBoard(row.project_id, event);
     ctx.broadcastCard(cardId, event);
-    return json({ cardId, from: "in_review", to: row.status });
+    return json({ cardId, from: before.status, to: row.status });
   } catch (cause) {
     return classifiedError(cause);
   }
@@ -1026,6 +1365,17 @@ export async function handleApiRequest(req: Request, ctx: RouteContext): Promise
   if (!path.startsWith("/api/")) return null;
   const method = req.method.toUpperCase();
 
+  // (#18) Checked decode: a malformed percent-escape in an id segment
+  // is a JSON 400, never an unguarded URIError 500 (HTML body).
+  const decodeId = (raw: string): string | null => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+  };
+  const badId = (): Response => error("bad_request: malformed id encoding", 400);
+
   if (method === "GET" && path === "/api/projects") return listProjects(ctx);
   if (method === "POST" && path === "/api/projects/import") {
     return importProjectHandler(ctx, req);
@@ -1033,36 +1383,44 @@ export async function handleApiRequest(req: Request, ctx: RouteContext): Promise
 
   const projectBoard = /^\/api\/projects\/([^/]+)\/board$/.exec(path);
   if (method === "GET" && projectBoard?.[1] !== undefined) {
-    return boardForProject(ctx, decodeURIComponent(projectBoard[1]));
+    const id = decodeId(projectBoard[1]);
+    return id === null ? badId() : boardForProject(ctx, id);
   }
   const projectGraph = /^\/api\/projects\/([^/]+)\/graph$/.exec(path);
   if (method === "GET" && projectGraph?.[1] !== undefined) {
-    return graphForProject(ctx, decodeURIComponent(projectGraph[1]), url);
+    const id = decodeId(projectGraph[1]);
+    return id === null ? badId() : graphForProject(ctx, id, url);
   }
 
   const cardDetailRoute = /^\/api\/cards\/([^/]+)$/.exec(path);
   if (method === "GET" && cardDetailRoute?.[1] !== undefined) {
-    return cardDetail(ctx, decodeURIComponent(cardDetailRoute[1]));
+    const id = decodeId(cardDetailRoute[1]);
+    return id === null ? badId() : cardDetail(ctx, id);
   }
   const cardDiff = /^\/api\/cards\/([^/]+)\/diff$/.exec(path);
   if (method === "GET" && cardDiff?.[1] !== undefined) {
-    return diffForCard(ctx, decodeURIComponent(cardDiff[1]));
+    const id = decodeId(cardDiff[1]);
+    return id === null ? badId() : diffForCard(ctx, id);
   }
   const cardRun = /^\/api\/cards\/([^/]+)\/run$/.exec(path);
   if (method === "POST" && cardRun?.[1] !== undefined) {
-    return runCardHandler(ctx, decodeURIComponent(cardRun[1]), req);
+    const id = decodeId(cardRun[1]);
+    return id === null ? badId() : runCardHandler(ctx, id, req);
   }
   const cardApprove = /^\/api\/cards\/([^/]+)\/approve$/.exec(path);
   if (method === "POST" && cardApprove?.[1] !== undefined) {
-    return approveCardHandler(ctx, decodeURIComponent(cardApprove[1]), req);
+    const id = decodeId(cardApprove[1]);
+    return id === null ? badId() : approveCardHandler(ctx, id, req);
   }
   const cardReject = /^\/api\/cards\/([^/]+)\/reject$/.exec(path);
   if (method === "POST" && cardReject?.[1] !== undefined) {
-    return rejectCardHandler(ctx, decodeURIComponent(cardReject[1]), req);
+    const id = decodeId(cardReject[1]);
+    return id === null ? badId() : rejectCardHandler(ctx, id, req);
   }
   const cardComments = /^\/api\/cards\/([^/]+)\/comments$/.exec(path);
   if (method === "POST" && cardComments?.[1] !== undefined) {
-    return commentHandler(ctx, decodeURIComponent(cardComments[1]), req);
+    const id = decodeId(cardComments[1]);
+    return id === null ? badId() : commentHandler(ctx, id, req);
   }
 
   return error(`not_found: ${method} ${path}`, 404);

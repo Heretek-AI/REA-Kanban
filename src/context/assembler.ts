@@ -1,6 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ReaConfig } from "../config";
 import type { ReaDb } from "../db/client";
 import { getCard, getProject, listLogicalsByProject } from "../db/queries";
@@ -96,11 +97,21 @@ interface BundleApprovedSymbolRow {
 
 interface BundleCache {
   instances: ReturnType<ReaDb["db"]["prepare"]>;
-  callEdges: ReturnType<ReaDb["db"]["prepare"]>;
+  calleeLogicalIds: ReturnType<ReaDb["db"]["prepare"]>;
   approvedSymbols: ReturnType<ReaDb["db"]["prepare"]>;
   logicalById: ReturnType<ReaDb["db"]["prepare"]>;
   unconsumedComments: ReturnType<ReaDb["db"]["prepare"]>;
   markCommentConsumed: ReturnType<ReaDb["db"]["prepare"]>;
+}
+
+/** Typed bundle-assembly failure (fail-closed exclude, late write, …). */
+export class BundleAssemblyError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BundleAssemblyError";
+    this.code = code;
+  }
 }
 
 const bundleByDb = new WeakMap<ReaDb, BundleCache>();
@@ -121,14 +132,17 @@ function bundleCacheFor(reaDb: ReaDb): BundleCache {
        WHERE lm.logical_function_id = ?
        ORDER BY b.platform, fi.address`,
     ),
-    callEdges: db.prepare(
-      `SELECT ce.binary_id AS binary_id, ce.caller_address AS caller_address,
-              ce.callee_address AS callee_address
-       FROM call_edges ce
-       WHERE ce.binary_id IN (
-         SELECT DISTINCT binary_id FROM logical_members WHERE logical_function_id = ?
-       )
-       ORDER BY ce.binary_id, ce.caller_address, ce.callee_address`,
+    // Join callers→callees in ONE query (logical_members on both ends);
+    // never fetch every edge of a binary and filter in JS (perf, PR1#1).
+    calleeLogicalIds: db.prepare(
+      `SELECT DISTINCT callee.logical_function_id AS logical_function_id
+       FROM logical_members caller
+       JOIN call_edges ce
+         ON ce.binary_id = caller.binary_id AND ce.caller_address = caller.address
+       JOIN logical_members callee
+         ON callee.binary_id = ce.binary_id AND callee.address = ce.callee_address
+       WHERE caller.logical_function_id = ? AND callee.logical_function_id <> ?
+       ORDER BY callee.logical_function_id`,
     ),
     approvedSymbols: db.prepare(
       `SELECT logical_function_id, canonical_name, c_signature, summary, confidence
@@ -242,13 +256,36 @@ export interface BundleResult {
   promptPath: string;
   bundleSha256: string;
   contextDir: string;
+  /**
+   * Id of the bundle's `consumeBundleComments` closure (the pending
+   * comment ids folded into this bundle). Callers MUST invoke the
+   * returned {@link BundleHandle.consumeComments} only after the bundle
+   * files are verified AND the agent has actually started (dispatch
+   * calls it at agent-start). Assembling alone never consumes (PR1#2).
+   */
+  pendingCommentIds: string[];
+  /** Mark this bundle's folded comments consumed (idempotent). */
+  consumeComments: () => void;
+  /** The pending-consumption handle (same function as `consumeComments`). */
+  confirmConsumed: () => void;
 }
+
+/** Alias returned by the deferred-consumption overload (same object). */
+export type BundleHandle = BundleResult;
 
 /**
  * The `task.json` payload shape (also the PROMPT.md machine half). Kept
  * JSON-serializable and sorted at write time so the content address is
  * stable across assemblies.
  */
+export interface ApprovedReportShape {
+  logical_function_id: string;
+  canonical_name: string;
+  c_signature: string;
+  summary: string;
+  confidence: number;
+}
+
 export interface BundleTask {
   bundle_sha256: string;
   card_id: string;
@@ -258,13 +295,13 @@ export interface BundleTask {
   canonical_key: string;
   project_id: string;
   instances: BundleEvidenceInstance[];
-  approved_callees: Array<{
-    logical_function_id: string;
-    canonical_name: string;
-    c_signature: string;
-    summary: string;
-    confidence: number;
-  }>;
+  approved_callees: ApprovedReportShape[];
+  /**
+   * Stage-2 ONLY: the approved Stage-1 report of THIS logical
+   * (name/signature/summary/notes from the accepted symbol row).
+   * `approved_callees` stays callees-only (PR1#3). Absent on Stage 1.
+   */
+  own_approved_report?: ApprovedReportShape & { algorithm_notes?: string };
   scc_peer_stubs: Array<{ logical_function_id: string; ghidra_name: string }>;
   output_contract: Record<string, unknown>;
   feedback?: {
@@ -281,14 +318,20 @@ export interface BundleTask {
 /**
  * Assemble and write the context bundle for `cardId` into
  * `<worktreePath>/.rea-context/` (created if absent) and exclude it via
- * `.git/info/exclude`. Returns the content address.
+ * the COMMON git dir's `info/exclude` (resolved with
+ * `git rev-parse --git-common-dir`, fail-closed — PR1#21). Returns the
+ * content address plus a deferred-consumption handle.
  *
  * Retry feedback (`opts.gateStderr` / `opts.agentLogTail`) is inlined;
- * unconsumed `diff_comments` are inlined and stamped `consumed_at`
- * inside an immediate transaction (a comment is consumed exactly once —
- * by the bundle that the next agent actually sees, D21).
+ * unconsumed `diff_comments` are folded in but NOT stamped consumed
+ * here (PR1#2): a comment is consumed exactly once — only when the
+ * caller invokes `consumeComments()` after both bundle files are
+ * written AND the agent has actually started. If assembly or setup
+ * fails before that point the comments stay pending for the retry.
  *
- * Throws when the card/project does not exist.
+ * Throws {@link BundleAssemblyError} when the exclude rule cannot be
+ * verified (never writes an unexcluded bundle), and when the card or
+ * project does not exist.
  */
 export function assembleBundle(
   reaDb: ReaDb,
@@ -304,9 +347,13 @@ export function assembleBundle(
   const cache = bundleCacheFor(reaDb);
   const now = opts.now ?? new Date().toISOString();
 
+  // Fail-closed exclude BEFORE any bundle write (PR1#21): when the
+  // worktree is a real git worktree we must prove `.rea-context/` is
+  // excluded; when it is not a git dir at all (bare unit-test dir) the
+  // exclude concern does not apply and we proceed.
+  ensureExclude(worktreePath);
   const ctxDir = join(worktreePath, CONTEXT_DIR);
   mkdirSync(ctxDir, { recursive: true });
-  ensureExclude(worktreePath);
 
   // Per-instance evidence for the card's logical function (both binaries).
   const instanceRows = cache.instances.all(card.logical_function_id) as BundleInstanceRow[];
@@ -352,17 +399,18 @@ export function assembleBundle(
   const sccPeerStubs = sccPeerStubsOf(reaDb, card, cache);
 
   // Feedback: gate stderr + agent-log tail + unconsumed diff comments.
+  // DEFERRED consumption (PR1#2): fold the pending comments into this
+  // bundle but do NOT stamp consumed_at yet — the caller confirms via
+  // `consumeComments()` once the bundle is on disk AND the agent has
+  // started. A failed write / failed setup leaves them pending.
   interface CommentRow {
     id: string;
     file_path: string;
     line_no: number;
     body: string;
   }
-  const comments = reaDb.immediateTransaction(() => {
-    const rows = cache.unconsumedComments.all(cardId) as CommentRow[];
-    for (const row of rows) cache.markCommentConsumed.run(now, row.id);
-    return rows;
-  });
+  const comments = cache.unconsumedComments.all(cardId) as CommentRow[];
+  const pendingCommentIds = comments.map((c) => c.id);
   const feedback: NonNullable<BundleTask["feedback"]> = {};
   if (opts.gateStderr !== undefined) feedback.gate_stderr = opts.gateStderr;
   if (opts.agentLogTail !== undefined) feedback.agent_log_tail = opts.agentLogTail;
@@ -384,6 +432,12 @@ export function assembleBundle(
   } | null;
   const canonicalKey = logicalRow?.canonical_key ?? card.logical_function_id;
 
+  // Stage-2 ONLY (PR1#3): the approved Stage-1 report of THIS logical —
+  // the agents' own accepted symbol (symbols row, source='agent' OR
+  // approved_by_card_id set) so a leaf function still sees its own
+  // approved identity; `approved_callees` remains callees-only.
+  const ownApprovedReport = ownApprovedReportOf(reaDb, card);
+
   const outputContract: Record<string, unknown> =
     card.stage === 1
       ? {
@@ -397,7 +451,15 @@ export function assembleBundle(
       : {
           kind: "stage2_reimplementation",
           target_language: project.target_language,
-          target_file_path: `${slugifySymbol(canonicalKey)}.${project.target_language === "go" ? "go" : project.target_language}`,
+          // Stable logical digest in EVERY target path (PR1#4):
+          // `pkg.Foo` and `pkg.foo` slugify identically, so the path
+          // carries an 8-hex sha256 of the canonical key. Extension
+          // preserved from the target language.
+          target_file_path: targetFilePathFor(
+            canonicalKey,
+            card.logical_function_id,
+            project.target_language,
+          ),
           gate_commands: config.gateCommands,
         };
 
@@ -410,6 +472,9 @@ export function assembleBundle(
     project_id: card.project_id,
     instances,
     approved_callees: approvedCallees,
+    ...(card.stage === 2 && ownApprovedReport !== null
+      ? { own_approved_report: ownApprovedReport }
+      : {}),
     scc_peer_stubs: sccPeerStubs,
     output_contract: outputContract,
     ...(Object.keys(feedback).length > 0 ? { feedback } : {}),
@@ -427,42 +492,168 @@ export function assembleBundle(
   writeFileSync(taskJsonPath, `${stableStringify(task)}\n`, "utf8");
   writeFileSync(promptPath, prompt, "utf8");
 
-  return { taskJsonPath, promptPath, bundleSha256, contextDir: ctxDir };
+  // Verify BOTH files landed before handing out the handle (PR1#2):
+  // on any write failure we throw and the pending comments stay
+  // unconsumed for the next attempt.
+  for (const [file, label] of [
+    [taskJsonPath, "task.json"],
+    [promptPath, "PROMPT.md"],
+  ] as const) {
+    if (!existsSync(file)) {
+      throw new BundleAssemblyError(
+        "bundle_write_failed",
+        `assembleBundle: ${label} not written at ${file}`,
+      );
+    }
+  }
+
+  let consumed = false;
+  const consumeComments = (): void => {
+    if (consumed || pendingCommentIds.length === 0) return;
+    consumed = true;
+    reaDb.immediateTransaction(() => {
+      for (const id of pendingCommentIds) cache.markCommentConsumed.run(now, id);
+    });
+  };
+
+  return {
+    taskJsonPath,
+    promptPath,
+    bundleSha256,
+    contextDir: ctxDir,
+    pendingCommentIds,
+    consumeComments,
+    confirmConsumed: consumeComments,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Internals
 // ---------------------------------------------------------------------------
 
-/** Append `.rea-context/` to the common `.git/info/exclude` if absent. */
+/**
+ * Stable Stage-2 target path: `<slug>-<hash8(canonicalKey)>.<ext>`.
+ * `pkg.Foo`/`pkg.foo` slugify identically; the digest (over the
+ * canonical key, falling back to the logical id) keeps them distinct
+ * while the extension follows the target language (PR1#4).
+ */
+export function targetFilePathFor(
+  canonicalKey: string,
+  logicalId: string,
+  targetLanguage: string,
+): string {
+  const ext = targetLanguage === "go" ? "go" : targetLanguage;
+  const digest = sha256Hex(canonicalKey || logicalId).slice(0, 8);
+  return `${slugifySymbol(canonicalKey)}-${digest}.${ext}`;
+}
+
+/**
+ * The approved Stage-1 report of this logical (Stage-2 bundles only):
+ * the accepted `symbols` row for the card's logical — an agent-approved
+ * row (approved_by_card_id set) wins, else a prepass row. Returns null
+ * when no symbol row exists yet (the prompt then carries no own-report
+ * section; Stage 2 without an approved Stage 1 is a scheduler bug the
+ * bundle surfaces honestly rather than inventing).
+ */
+function ownApprovedReportOf(
+  reaDb: ReaDb,
+  card: { project_id: string; logical_function_id: string; stage: number },
+): (ApprovedReportShape & { algorithm_notes?: string }) | null {
+  if (card.stage !== 2) return null;
+  const row = reaDb.db
+    .prepare(
+      `SELECT logical_function_id, canonical_name, c_signature, summary, confidence, approved_by_card_id
+       FROM symbols
+       WHERE project_id = ? AND logical_function_id = ?
+       ORDER BY (approved_by_card_id IS NOT NULL) DESC, version DESC
+       LIMIT 1`,
+    )
+    .get(card.project_id, card.logical_function_id) as {
+    logical_function_id: string;
+    canonical_name: string;
+    c_signature: string;
+    summary: string;
+    confidence: number;
+    approved_by_card_id: string | null;
+  } | null;
+  if (row === null) return null;
+  // algorithm_notes live on the accepted proposal, not the symbols row:
+  // surface the latest accepted proposal's notes when one is on record.
+  const prop = reaDb.db
+    .prepare(
+      `SELECT algorithm_notes FROM symbol_proposals
+       WHERE logical_function_id = ? AND status = 'accepted'
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(card.logical_function_id) as { algorithm_notes: string } | null;
+  return {
+    logical_function_id: row.logical_function_id,
+    canonical_name: row.canonical_name,
+    c_signature: row.c_signature,
+    summary: row.summary,
+    confidence: row.confidence,
+    ...(prop !== null && prop.algorithm_notes.length > 0
+      ? { algorithm_notes: prop.algorithm_notes }
+      : {}),
+  };
+}
+
+/**
+ * Append `.rea-context/` to the COMMON git dir's `info/exclude`
+ * (fail-closed, PR1#21). The common dir is resolved with
+ * `git rev-parse --git-common-dir` (argv spawn, never a shell string)
+ * plus a `.git`-file fallback for the linked-worktree case. When the
+ * path is not inside any git work tree (bare unit-test dir) there is
+ * nothing to exclude and assembly proceeds; when it IS a work tree
+ * but the rule cannot be written or verified, assembly FAILS with a
+ * typed {@link BundleAssemblyError} before any bundle file is written.
+ */
 function ensureExclude(worktreePath: string): void {
-  const gitFile = join(worktreePath, ".git");
-  // Linked worktrees have a `.git` FILE: `gitdir: <path>` points at the
-  // per-worktree administrative dir, whose `commondir` file points back
-  // at the SHARED common dir. `info/exclude` lives in the COMMON dir —
-  // writing it under the per-worktree dir is silently ignored by git
-  // (spec §8.8/§8.10; verified empirically in the M5 worktree suite).
+  const probed = spawnSync("git", ["-C", worktreePath, "rev-parse", "--is-inside-work-tree"], {
+    encoding: "utf8",
+  });
+  const inside = probed.status === 0 && (probed.stdout ?? "").trim() === "true";
+  if (!inside) return; // bare test dir — no git to exclude from
+
   let commonDir: string | null = null;
-  try {
-    const text = readFileSync(gitFile, "utf8").trim();
-    const m = /^gitdir:\s*(.+)$/.exec(text);
-    if (m?.[1] !== undefined) {
-      const adminDir = m[1].startsWith("/") ? m[1] : join(worktreePath, m[1]);
-      try {
-        const commondirText = readFileSync(join(adminDir, "commondir"), "utf8").trim();
-        commonDir = commondirText.startsWith("/") ? commondirText : join(adminDir, commondirText);
-      } catch {
-        commonDir = adminDir;
-      }
-    } else {
-      commonDir = gitFile; // main worktree: `.git` is the real dir
+  const common = spawnSync("git", ["-C", worktreePath, "rev-parse", "--git-common-dir"], {
+    encoding: "utf8",
+  });
+  if (common.status === 0) {
+    const raw = (common.stdout ?? "").trim();
+    if (raw.length > 0) {
+      commonDir = raw.startsWith("/") ? raw : resolve(worktreePath, raw);
     }
-  } catch {
-    // No `.git` file yet (bare test dir) — exclude is best-effort there;
-    // a real worktree always has one (createWorktree ran first).
-    return;
   }
-  if (commonDir === null) return;
+  if (commonDir === null) {
+    // Fallback: parse the `.git` file (linked worktree) / dir (main).
+    const gitFile = join(worktreePath, ".git");
+    try {
+      const text = readFileSync(gitFile, "utf8").trim();
+      const m = /^gitdir:\s*(.+)$/.exec(text);
+      if (m?.[1] !== undefined) {
+        const adminDir = m[1].startsWith("/") ? m[1] : join(worktreePath, m[1]);
+        try {
+          const commondirText = readFileSync(join(adminDir, "commondir"), "utf8").trim();
+          commonDir = commondirText.startsWith("/")
+            ? commondirText
+            : resolve(adminDir, commondirText);
+        } catch {
+          commonDir = adminDir;
+        }
+      } else {
+        commonDir = gitFile; // main worktree: `.git` is the real dir
+      }
+    } catch {
+      commonDir = null;
+    }
+  }
+  if (commonDir === null) {
+    throw new BundleAssemblyError(
+      "exclude_unresolvable",
+      `assembleBundle: cannot resolve git common dir for ${worktreePath}; refusing to write an unexcluded bundle`,
+    );
+  }
   const excludePath = join(commonDir, "info", "exclude");
   try {
     mkdirSync(join(commonDir, "info"), { recursive: true });
@@ -474,36 +665,33 @@ function ensureExclude(worktreePath: string): void {
         "utf8",
       );
     }
+  } catch (cause) {
+    throw new BundleAssemblyError(
+      "exclude_unwritable",
+      `assembleBundle: cannot write ${excludePath}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  }
+  // Verify the rule is actually present before writing the bundle.
+  let verified = false;
+  try {
+    verified = readFileSync(excludePath, "utf8").split("\n").includes(EXCLUDE_LINE);
   } catch {
-    // Best-effort: the M6 gate asserts absence from staged files.
+    verified = false;
+  }
+  if (!verified) {
+    throw new BundleAssemblyError(
+      "exclude_unverified",
+      `assembleBundle: exclude rule ${EXCLUDE_LINE} not present in ${excludePath} after write`,
+    );
   }
 }
 
-/** Distinct callee logical ids reached from this logical's instances. */
-function calleeLogicalIdsOf(reaDb: ReaDb, logicalId: string, cache: BundleCache): Set<string> {
-  const edges = cache.callEdges.all(logicalId) as Array<{
-    binary_id: string;
-    caller_address: string;
-    callee_address: string;
+/** Distinct callee logical ids reached from this logical's instances (single JOIN query). */
+function calleeLogicalIdsOf(_reaDb: ReaDb, logicalId: string, cache: BundleCache): Set<string> {
+  const rows = cache.calleeLogicalIds.all(logicalId, logicalId) as Array<{
+    logical_function_id: string;
   }>;
-  // (binary,address) → logical for instances of this logical are the
-  // callers; resolve every callee instance to its logical.
-  const instanceLogical = new Map<string, string>();
-  const instRows = cache.instances.all(logicalId) as BundleInstanceRow[];
-  for (const r of instRows) instanceLogical.set(`${r.binary_id}|${r.address}`, logicalId);
-  const callees = new Set<string>();
-  // Resolve callee instances via member lookup (bound params).
-  const calleeStmt = reaDb.db.prepare(
-    "SELECT logical_function_id FROM logical_members WHERE binary_id = ? AND address = ?",
-  );
-  for (const e of edges) {
-    if (!instanceLogical.has(`${e.binary_id}|${e.caller_address}`)) continue;
-    const row = calleeStmt.get(e.binary_id, e.callee_address) as {
-      logical_function_id: string;
-    } | null;
-    if (row !== null && row.logical_function_id !== logicalId) callees.add(row.logical_function_id);
-  }
-  return callees;
+  return new Set(rows.map((r) => r.logical_function_id));
 }
 
 /** SCC peers (same scc_id, cycle) with ghidra_name only — stubs, no bodies. */
@@ -619,10 +807,38 @@ function buildPrompt(
         "",
         `Logical: ${task.canonical_key} (report_depth=${task.report_depth})`,
         "",
-        "Approved Stage-1 identity for this logical is in the callee table",
-        "below; rebuild it from the evidence (never from source — D16).",
+        "Rebuild this function from the evidence below (never from source",
+        "— D16). Your own approved Stage-1 identity is the own-report",
+        "section that follows; the callee table lists callees only.",
       ].join("\n"),
     );
+    if (task.own_approved_report !== undefined) {
+      const own = task.own_approved_report;
+      parts.push(
+        [
+          "",
+          "## Own approved Stage-1 report (this function)",
+          "",
+          `- name: ${own.canonical_name}`,
+          `- signature: ${own.c_signature}`,
+          `- summary: ${own.summary}`,
+          `- confidence: ${own.confidence}`,
+          ...(own.algorithm_notes !== undefined && own.algorithm_notes.length > 0
+            ? [`- algorithm_notes: ${own.algorithm_notes}`]
+            : []),
+        ].join("\n"),
+      );
+    } else {
+      parts.push(
+        [
+          "",
+          "## Own approved Stage-1 report (this function)",
+          "",
+          "(none on record — rebuild the identity from the evidence; the",
+          "approved callee table below covers callees only.)",
+        ].join("\n"),
+      );
+    }
     if (task.approved_callees.length > 0) {
       parts.push(
         [

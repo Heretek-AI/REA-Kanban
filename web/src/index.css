@@ -1,6 +1,25 @@
 /* Tailwind v4 (CSS-first config, D21) — no tailwind.config.js. */
 @import "tailwindcss";
 
+/* shadcn-style theme tokens (dark palette; PR1 #41): the button
+   variants reference primary/destructive/ring colors — define them
+   here so the classes compile to real CSS. */
+@theme {
+  --color-background: oklch(0.14 0.005 285);
+  --color-foreground: oklch(0.92 0.004 286);
+  --color-primary: oklch(0.92 0.004 286);
+  --color-primary-foreground: oklch(0.21 0.006 285);
+  --color-secondary: oklch(0.27 0.006 286);
+  --color-secondary-foreground: oklch(0.92 0.004 286);
+  --color-destructive: oklch(0.58 0.22 27);
+  --color-destructive-foreground: oklch(0.98 0.01 27);
+  --color-accent: oklch(0.27 0.006 286);
+  --color-accent-foreground: oklch(0.92 0.004 286);
+  --color-border: oklch(0.37 0.006 300);
+  --color-input: oklch(0.37 0.006 300);
+  --color-ring: oklch(0.65 0.15 230);
+}
+
 :root {
   --font-sans: ui-sans-system, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;

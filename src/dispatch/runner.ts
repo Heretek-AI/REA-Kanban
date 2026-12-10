@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { ClaudeRunner } from "../agents/claude";
 import { ensureWorktreeHooks } from "../agents/hook-injector";
 import { OpencodeRunner } from "../agents/opencode";
@@ -18,13 +18,22 @@ import {
 } from "../gates/runner";
 import {
   branchNameFor,
+  canonicalPath,
   createWorktree,
   isInsideWorkTree,
   isWorktreeDirty,
+  parseWorktreeList,
   WorktreeError,
   worktreePathFor,
 } from "../git/worktree";
-import { type CardStatus, canStart, transitionCard } from "../scheduler/state-machine";
+import {
+  type CardStatus,
+  canStart,
+  claimCard,
+  snapshotCalleeSignatures,
+  transitionCard,
+} from "../scheduler/state-machine";
+import { proposeSymbol } from "../symbols/registry";
 
 /**
  * Run dispatch (spec §7 M7, D10/D14/D15).
@@ -230,6 +239,8 @@ const STARTABLE: readonly CardStatus[] = ["ready", "gate_failed", "stale"];
 
 interface DispatchCache {
   attemptCount: ReturnType<ReaDb["db"]["prepare"]>;
+  /** Count of REAL agent attempts (excludes foreign-worktree refusals, PR1#9). */
+  agentAttemptCount: ReturnType<ReaDb["db"]["prepare"]>;
   maxAttemptNo: ReturnType<ReaDb["db"]["prepare"]>;
   lastAttemptLogPath: ReturnType<ReaDb["db"]["prepare"]>;
   syncAttemptCount: ReturnType<ReaDb["db"]["prepare"]>;
@@ -237,7 +248,14 @@ interface DispatchCache {
   setRunFields: ReturnType<ReaDb["db"]["prepare"]>;
   setLastGate: ReturnType<ReaDb["db"]["prepare"]>;
   logicalKeyById: ReturnType<ReaDb["db"]["prepare"]>;
+  cardStage: ReturnType<ReaDb["db"]["prepare"]>;
+  pendingProposalsByCard: ReturnType<ReaDb["db"]["prepare"]>;
 }
+
+/** gate_json check name marking a foreign-worktree REFUSAL attempt (not an agent attempt). */
+export const REFUSAL_GATE_CHECK = "worktree-refusal";
+/** Prefix of the log_path sentinel written on refusal rows (never counted as ownership). */
+export const REFUSAL_LOG_SENTINEL = "refused:";
 
 const dispatchByDb = new WeakMap<ReaDb, DispatchCache>();
 
@@ -247,6 +265,15 @@ function dispatchCacheFor(reaDb: ReaDb): DispatchCache {
   const db = reaDb.db;
   const cache: DispatchCache = {
     attemptCount: db.prepare("SELECT COUNT(*) AS n FROM task_attempts WHERE card_id = ?"),
+    // Ownership evidence = attempts produced by an actual agent run.
+    // Refusal rows carry the `refused:` log sentinel + a
+    // `worktree-refusal` gate check and NEVER count (PR1#9): a second
+    // run must not inherit dirty-guard bypass from a prior refusal.
+    agentAttemptCount: db.prepare(
+      `SELECT COUNT(*) AS n FROM task_attempts
+       WHERE card_id = ? AND (log_path IS NULL OR log_path NOT LIKE 'refused:%')
+         AND (gate_json IS NULL OR gate_json NOT LIKE '%"worktree-refusal"%')`,
+    ),
     maxAttemptNo: db.prepare(
       "SELECT COALESCE(MAX(attempt_no), 0) AS n FROM task_attempts WHERE card_id = ?",
     ),
@@ -262,6 +289,10 @@ function dispatchCacheFor(reaDb: ReaDb): DispatchCache {
     ),
     setLastGate: db.prepare("UPDATE cards SET last_gate_json = ?, updated_at = ? WHERE id = ?"),
     logicalKeyById: db.prepare("SELECT canonical_key FROM logical_functions WHERE id = ?"),
+    cardStage: db.prepare("SELECT stage FROM cards WHERE id = ?"),
+    pendingProposalsByCard: db.prepare(
+      "SELECT COUNT(*) AS n FROM symbol_proposals WHERE card_id = ? AND status = 'pending'",
+    ),
   };
   dispatchByDb.set(reaDb, cache);
   return cache;
@@ -321,6 +352,37 @@ function logTailFromFile(path: string | null): string | undefined {
   }
 }
 
+/** Run one git argv array to completion (argv only), capturing stderr. */
+async function runGitArgv(
+  argv: string[],
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { exitCode: await proc.exited, stdout, stderr };
+}
+
+/**
+ * Is `worktreePath` REGISTERED to `repoPath` on `branchName`?
+ * `git worktree list --porcelain` from the TARGET repo must contain an
+ * entry whose canonical path matches and whose branch matches
+ * (PR1#8) — a standalone repo merely sitting at the path is foreign.
+ */
+export async function isRegisteredWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branchName: string,
+): Promise<boolean> {
+  const result = await runGitArgv(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
+  if (result.exitCode !== 0) return false;
+  const wantPath = canonicalPath(worktreePath);
+  return parseWorktreeList(result.stdout).some(
+    (e) => (e.branch ?? null) === branchName && canonicalPath(e.path) === wantPath,
+  );
+}
+
 /** Current branch of a worktree via argv git (null when undiscoverable). */
 async function currentBranch(worktreePath: string): Promise<string | null> {
   const proc = Bun.spawn(["git", "-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], {
@@ -335,7 +397,28 @@ async function currentBranch(worktreePath: string): Promise<string | null> {
   return branch.length > 0 ? branch : null;
 }
 
-/** Attach an already-existing card branch when the worktree dir vanished. */
+/**
+ * Attach an already-existing card branch when the worktree dir vanished.
+ * On failure the typed error carries the git stderr/stdout diagnostic
+ * (PR1#13 — never discarded).
+ */
+export class AttachBranchError extends DispatchError {
+  constructor(
+    readonly repoPath: string,
+    readonly worktreePath: string,
+    readonly branchName: string,
+    readonly stderr: string,
+    readonly stdout: string,
+    readonly exitCode: number,
+  ) {
+    super(
+      "attach_branch_failed",
+      `git worktree add ${worktreePath} ${branchName} failed (${exitCode}): ${stderr.trim() || stdout.trim()}`,
+    );
+    this.name = "AttachBranchError";
+  }
+}
+
 async function attachExistingBranch(
   repoPath: string,
   worktreePath: string,
@@ -346,11 +429,26 @@ async function attachExistingBranch(
     stderr: "pipe",
     stdin: "ignore",
   });
+  const out = await new Response(proc.stdout).text();
   const err = await new Response(proc.stderr).text();
   const code = await proc.exited;
-  if (code !== 0) return false;
-  void err;
+  if (code !== 0) {
+    attachDiagnostics.set(`${repoPath}|${worktreePath}|${branchName}`, { err, out, code });
+    return false;
+  }
   return true;
+}
+
+const attachDiagnostics = new Map<string, { err: string; out: string; code: number }>();
+
+export function lastAttachDiagnostic(
+  repoPath: string,
+  worktreePath: string,
+  branchName: string,
+): AttachBranchError | null {
+  const d = attachDiagnostics.get(`${repoPath}|${worktreePath}|${branchName}`);
+  if (d === undefined) return null;
+  return new AttachBranchError(repoPath, worktreePath, branchName, d.err, d.out, d.code);
 }
 
 /** Sanitize a card id for use as a single log directory segment. */
@@ -381,12 +479,29 @@ function resolveRunner(deps: DispatcherDeps, opts: RunCardOptions): AgentRunner 
  * exposes them (`lastRawLines` seam — both stock live adapters do
  * since M10). Runners without the seam are a deliberate no-op:
  * synthesized lines would corrupt replay fidelity (see header).
+ *
+ * A recording failure is NON-FATAL (PR1#10): it must never skip the
+ * gate or the attempt row (the card would stick in_progress). The
+ * diagnostic is returned so the caller can surface it in the attempt
+ * log; the attempt proceeds through the normal gate/transition path.
  */
-function maybeRecordTranscript(runner: AgentRunner, dataDir: string, bundleSha256: string): void {
-  const candidate = (runner as { lastRawLines?: unknown }).lastRawLines;
-  if (!Array.isArray(candidate)) return;
-  if (!candidate.every((l): l is string => typeof l === "string")) return;
-  recordRun(dataDir, bundleSha256, candidate);
+function maybeRecordTranscript(
+  runner: AgentRunner,
+  dataDir: string,
+  bundleSha256: string,
+): { ok: true } | { ok: false; error: string } {
+  try {
+    const candidate = (runner as { lastRawLines?: unknown }).lastRawLines;
+    if (!Array.isArray(candidate)) return { ok: true };
+    if (!candidate.every((l): l is string => typeof l === "string")) return { ok: true };
+    recordRun(dataDir, bundleSha256, candidate);
+    return { ok: true };
+  } catch (cause) {
+    return {
+      ok: false,
+      error: cause instanceof Error ? cause.message : String(cause),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +560,7 @@ function refuseForeignWorktree(args: {
     failureClass: "infra",
     checks: [
       {
-        name: "worktree",
+        name: REFUSAL_GATE_CHECK,
         ok: false,
         stdout: "",
         stderr: args.reason,
@@ -465,7 +580,9 @@ function refuseForeignWorktree(args: {
       finished_at: now,
       exit_code: null,
       gate_json: gateJson,
-      log_path: null,
+      // Refusal sentinel: this row must never count as ownership
+      // evidence for the dirty-worktree guard (PR1#9).
+      log_path: `${REFUSAL_LOG_SENTINEL}${args.worktreePath}`,
       failure_class: "infra",
     },
     { infraCountAfter: infraAfter, now },
@@ -524,20 +641,24 @@ async function runCardImpl(
   }
 
   // Concurrency first, before any transition or filesystem effect.
+  // PR1 W3 #23 wiring (orchestrator): capacity is re-checked atomically
+  // inside claimCard at claim time below; this early check only avoids
+  // pointless worktree setup when the project is already full.
+  const atCapacity = (): RunReport => ({
+    cardId,
+    projectId: project.id,
+    started: false,
+    reason: "at_capacity",
+    outcome: "at_capacity",
+    attempts: 0,
+    bundleSha256s: [],
+    agent: agentName,
+    worktreePath: null,
+    branchName: null,
+    failureClass: null,
+  });
   if (!canStart(db, project.id, config.maxConcurrency)) {
-    return {
-      cardId,
-      projectId: project.id,
-      started: false,
-      reason: "at_capacity",
-      outcome: "at_capacity",
-      attempts: 0,
-      bundleSha256s: [],
-      agent: agentName,
-      worktreePath: null,
-      branchName: null,
-      failureClass: null,
-    };
+    return atCapacity();
   }
 
   const logicalRow = cache.logicalKeyById.get(card.logical_function_id) as {
@@ -554,18 +675,29 @@ async function runCardImpl(
   const retryLimit = card.retry_limit;
   const priorMaxAttemptNo = scalarCount(cache.maxAttemptNo, cardId);
   const priorCount = scalarCount(cache.attemptCount, cardId);
+  // Ownership requires evidence of a prior REAL agent attempt
+  // (PR1#9): refusal rows never count, so a second run cannot bypass
+  // the dirty guard on the strength of an earlier refusal.
+  const priorAgentCount = scalarCount(cache.agentAttemptCount, cardId);
 
   // Worktree ensure (create, attach existing branch, or reuse).
   if (existsSync(join(worktreePath, ".git"))) {
     const inside = await isInsideWorkTree(worktreePath).catch(() => false);
     const branch = inside ? await currentBranch(worktreePath) : null;
+    const registered = inside
+      ? await isRegisteredWorktree(project.target_repo_path, worktreePath, branchName).catch(
+          () => false,
+        )
+      : false;
     const dirty = inside ? await isWorktreeDirty(worktreePath).catch(() => true) : true;
-    if (!inside || branch !== branchName || (dirty && priorCount === 0)) {
+    if (!inside || !registered || branch !== branchName || (dirty && priorAgentCount === 0)) {
       const why = !inside
         ? "path is not inside a git work tree"
-        : branch !== branchName
-          ? `worktree is on branch ${branch ?? "(unknown)"}, expected ${branchName}`
-          : "worktree is dirty with no prior attempts on record";
+        : !registered
+          ? `path is not registered to ${project.target_repo_path} on branch ${branchName} (standalone repo or foreign registration)`
+          : branch !== branchName
+            ? `worktree is on branch ${branch ?? "(unknown)"}, expected ${branchName}`
+            : "worktree is dirty with no prior agent attempts on record";
       refuseForeignWorktree({
         db,
         cardId,
@@ -597,9 +729,12 @@ async function runCardImpl(
             : cause instanceof Error
               ? cause.message
               : String(cause);
+        const diag = lastAttachDiagnostic(project.target_repo_path, worktreePath, branchName);
+        // PR1#13: surface the attach diagnostic instead of discarding it.
+        const fullDetail = diag !== null ? `${detail}; attach failed: ${diag.message}` : detail;
         throw new DispatchError(
           "worktree_create_failed",
-          `runCard: cannot create worktree for card ${cardId}: ${detail}`,
+          `runCard: cannot create worktree for card ${cardId}: ${fullDetail}`,
         );
       }
     }
@@ -626,6 +761,38 @@ async function runCardImpl(
   });
 }
 
+/**
+ * Infra-release variant for a PASS whose Stage-2 artifact could not be
+ * committed (PR1#12): the attempt row already persisted as a pass, so
+ * this only moves the CARD (in_progress → ready/parked) and advances
+ * the infra counter. The next attempt re-runs the agent/gates.
+ */
+function releaseAfterPass(args: {
+  db: ReaDb;
+  cardId: string;
+  attemptNo: number;
+  agent: string;
+  infraCount: number;
+  retryLimit: number;
+  reason: string;
+  now: () => string;
+  startedAt: string;
+  logPath: string;
+}): { outcome: "requeued" | "parked"; infraAfter: number } {
+  void args.attemptNo;
+  void args.agent;
+  void args.startedAt;
+  void args.logPath;
+  void args.reason;
+  const now = args.now();
+  const infraAfter = args.infraCount + 1;
+  const cache = dispatchCacheFor(args.db);
+  cache.setInfraCount.run(infraAfter, now, args.cardId);
+  const exhausted = !(infraAfter < args.retryLimit);
+  transitionCard(args.db, args.cardId, exhausted ? "parked" : "ready");
+  return { outcome: exhausted ? "parked" : "requeued", infraAfter };
+}
+
 /** Run one agent stream, logging every event; returns its terminal event. */
 async function streamAgentAttempt(args: {
   runner: AgentRunner;
@@ -636,6 +803,8 @@ async function streamAgentAttempt(args: {
   bundleSha256: string;
   logPath: string;
   opts: RunCardOptions;
+  /** Extra observer (fallback-proposal text accumulation, PR1#20). */
+  onEventExtra?: (event: AgentEvent) => void;
 }): Promise<{ terminal: AgentEvent | undefined; thrownMessage: string | undefined }> {
   let terminal: AgentEvent | undefined;
   let thrownMessage: string | undefined;
@@ -646,6 +815,7 @@ async function streamAgentAttempt(args: {
       ...(args.opts.timeoutMs !== undefined ? { timeoutMs: args.opts.timeoutMs } : {}),
     })) {
       appendFileSync(args.logPath, `${JSON.stringify(event)}\n`, "utf8");
+      args.onEventExtra?.(event);
       await args.opts.onEvent?.(event, {
         cardId: args.cardId,
         attemptNo: args.attemptNo,
@@ -745,6 +915,220 @@ interface DispatchLoopCtx {
   entryStatus: CardStatus;
 }
 
+/**
+ * Release a card stuck `in_progress` after a SETUP failure (bundle
+ * write, hook write, log write — anything before the agent actually
+ * streams): route through the normal infra bookkeeping so the
+ * card lands `ready` (budget left) or `parked` (exhausted), NEVER
+ * stuck in_progress (PR1#2). Pending diff comments stay unconsumed.
+ */
+function releaseSetupFailure(args: {
+  db: ReaDb;
+  cache: DispatchCache;
+  cardId: string;
+  agent: string;
+  attemptNo: number;
+  infraCount: number;
+  retryLimit: number;
+  reason: string;
+  now: () => string;
+  startedAt: string;
+}): { outcome: "requeued" | "parked"; infraAfter: number } {
+  const now = args.now();
+  const gateJson = JSON.stringify({
+    passed: false,
+    failureClass: "infra",
+    checks: [
+      {
+        name: "setup",
+        ok: false,
+        stdout: "",
+        stderr: args.reason,
+        exitCode: null,
+        failureClass: "infra",
+      },
+    ],
+  });
+  const infraAfter = args.infraCount + 1;
+  recordAttempt(
+    args.db,
+    {
+      id: `att:${args.cardId}:${args.attemptNo}`,
+      card_id: args.cardId,
+      attempt_no: args.attemptNo,
+      agent: args.agent,
+      started_at: args.startedAt,
+      finished_at: now,
+      exit_code: null,
+      gate_json: gateJson,
+      log_path: null,
+      failure_class: "infra",
+    },
+    { infraCountAfter: infraAfter, now },
+  );
+  const exhausted = !(infraAfter < args.retryLimit);
+  transitionCard(args.db, args.cardId, exhausted ? "parked" : "ready");
+  return { outcome: exhausted ? "parked" : "requeued", infraAfter };
+}
+
+/** Run one git argv in the worktree; typed error on failure (stderr preserved). */
+async function gitInWorktree(worktreePath: string, argv: string[]): Promise<void> {
+  const result = await runGitArgv(["git", "-C", worktreePath, ...argv]);
+  if (result.exitCode !== 0) {
+    throw new DispatchError(
+      "stage2_commit_failed",
+      `git ${argv.join(" ")} failed (${result.exitCode}): ${(result.stderr || result.stdout).trim()}`,
+    );
+  }
+}
+
+/**
+ * Stage-2 artifact commit (PR1#12): after the gates pass, commit the
+ * VALIDATED target file (and only it) onto the card branch so approval
+ * merges real content instead of force-removing the only copy.
+ * Contract for W4 (routes lane, not edited here): approval must refuse
+ * when the artifact is not in the branch — dispatch guarantees the
+ * commit; routes must verify `git cat-file -e branch:<target>` before
+ * merge/remove. Returns true when an artifact was committed.
+ */
+async function commitStage2Artifact(args: {
+  worktreePath: string;
+  branchName: string;
+  targetFile: string;
+}): Promise<boolean> {
+  const { worktreePath, targetFile } = args;
+  const abs = resolve(worktreePath, targetFile);
+  if (!abs.startsWith(resolve(worktreePath) + sep)) {
+    throw new DispatchError(
+      "stage2_bad_target",
+      `stage2 target ${targetFile} escapes the worktree`,
+    );
+  }
+  if (!existsSync(abs)) return false;
+  await gitInWorktree(worktreePath, ["add", "--", targetFile]);
+  // Nothing staged → already committed by the agent; treat as present.
+  const staged = await runGitArgv(["git", "-C", worktreePath, "diff", "--cached", "--quiet"]);
+  if (staged.exitCode === 0) return true;
+  await gitInWorktree(worktreePath, [
+    "commit",
+    "--quiet",
+    "-m",
+    `rea stage2: ${targetFile}`,
+    "--",
+    targetFile,
+  ]);
+  return true;
+}
+
+/** True when `<branch>:<target>` resolves in the repo (artifact committed). */
+async function artifactInBranch(
+  repoPath: string,
+  branchName: string,
+  targetFile: string,
+): Promise<boolean> {
+  const result = await runGitArgv([
+    "git",
+    "-C",
+    repoPath,
+    "cat-file",
+    "-e",
+    `${branchName}:${targetFile}`,
+  ]);
+  return result.exitCode === 0;
+}
+
+/**
+ * Extract a Stage-1 JSON report from accumulated agent text events
+ * (fenced ```json blocks first, then the last bare balanced object)
+ * and normalize the snake_case report shape to a registry input.
+ * Pure + exported for tests (PR1#20 fallback seam).
+ */
+export function extractAgentReportJson(text: string): Record<string, unknown> | null {
+  const candidates: string[] = [];
+  const fenced = /```json\s*\n([\s\S]*?)```/gi;
+  for (let m = fenced.exec(text); m !== null; m = fenced.exec(text)) {
+    if (m[1] !== undefined) candidates.push(m[1]);
+  }
+  if (candidates.length === 0) {
+    // Last balanced {...} object in the text (report is the final block).
+    let depth = 0;
+    let start = -1;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "{") {
+        if (depth === 0) start = i;
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0 && start >= 0) candidates.push(text.slice(start, i + 1));
+      }
+    }
+    if (candidates.length === 0) return null;
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = candidates[i] as string;
+      const obj = JSON.parse(parsed) as Record<string, unknown>;
+      if (typeof obj === "object" && obj !== null && !Array.isArray(obj)) return obj;
+    } catch {
+      // try the previous candidate
+    }
+  }
+  return null;
+}
+
+/** Accumulate final-report candidate text from text events (bounded). */
+export function agentTextOf(events: AgentEvent[]): string {
+  const parts: string[] = [];
+  for (const e of events) if (e.type === "text") parts.push(e.text);
+  return parts.join("\n");
+}
+
+/**
+ * Fallback proposal submission (PR1#20): when a live agent emitted its
+ * Stage-1 JSON report as text but never called rea_propose_symbol
+ * (no pending proposal on the card), submit it through the registry.
+ * Returns the registry verdict string; never throws.
+ */
+export function submitFallbackProposal(args: {
+  db: ReaDb;
+  cardId: string;
+  reportJson: Record<string, unknown>;
+}): string {
+  const { db, cardId, reportJson } = args;
+  const proposedName = typeof reportJson.proposed_name === "string" ? reportJson.proposed_name : "";
+  const evidence = reportJson.evidence_json ?? reportJson.evidence;
+  if (proposedName.length === 0 || evidence === undefined) {
+    return "skipped: report missing proposed_name/evidence_json";
+  }
+  const input = {
+    cardId,
+    kind: "function" as const,
+    proposedName,
+    cSignature: typeof reportJson.c_signature === "string" ? reportJson.c_signature : undefined,
+    summary: typeof reportJson.summary === "string" ? reportJson.summary : undefined,
+    algorithmNotes:
+      typeof reportJson.algorithm_notes === "string" ? reportJson.algorithm_notes : undefined,
+    typesJson:
+      typeof reportJson.types_json === "string"
+        ? reportJson.types_json
+        : typeof reportJson.types === "string"
+          ? reportJson.types
+          : reportJson.types_json !== undefined
+            ? JSON.stringify(reportJson.types_json)
+            : undefined,
+    evidence: evidence as Parameters<typeof proposeSymbol>[1]["evidence"],
+    confidenceAdvisory:
+      typeof reportJson.confidence_advisory === "number"
+        ? reportJson.confidence_advisory
+        : undefined,
+  };
+  const result = proposeSymbol(db, input);
+  return result.ok
+    ? `fallback proposal ${result.proposalId} pending (confidence ${result.computedConfidence})`
+    : `fallback proposal rejected (${result.code}): ${result.reason}`;
+}
+
 /** The attempt loop (bundle → agent → gate → transition, infra retry). */
 async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
   const { deps, opts, now, cache, runner, agentName, cardId } = ctx;
@@ -755,21 +1139,74 @@ async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
   const bundleSha256s: string[] = [];
   let attemptsMade = 0;
 
-  // Enter in_progress (stale goes through its §6.2 ready edge).
-  if (ctx.entryStatus === "stale") transitionCard(db, cardId, "ready");
-  transitionCard(db, cardId, "in_progress");
+  // Enter in_progress via the transactional claim (PR1 W3 #23 wiring,
+  // orchestrator): capacity + legal claim commit atomically inside
+  // claimCard, closing the check-then-act race. claimCard handles the
+  // stale→ready edge internally. A capacity loss here (another
+  // dispatcher claimed the last slot since the entry check) returns
+  // at_capacity with zero attempts — never a partial start.
+  {
+    const claim = claimCard(db, cardId, { maxConcurrency: config.maxConcurrency });
+    if (!claim.claimed) {
+      return {
+        cardId,
+        projectId: ctx.projectId,
+        started: false,
+        reason: "at_capacity",
+        outcome: "at_capacity",
+        attempts: 0,
+        bundleSha256s: [],
+        agent: agentName,
+        worktreePath: null,
+        branchName: null,
+        failureClass: null,
+      };
+    }
+  }
   cache.setRunFields.run(agentName, ctx.worktreePath, ctx.branchName, now(), cardId);
 
   // Fleet hooks (L1, D15): writes `.claude/settings.local.json` only
   // (M6 injector; a preserved human override is left untouched).
-  const hooks = ensureWorktreeHooks(ctx.worktreePath);
-  if (hooks.action === "preserved") {
-    // Surface in the run log rather than silently clobbering (M6 policy).
-    appendFileSync(
-      join(ctx.worktreePath, ".rea-context", "dispatch.log"),
-      `note: preserved existing ${hooks.path} (differing local override)\n`,
-      "utf8",
-    );
+  // Setup failures (hooks, bundle, logs — anything before the agent
+  // streams) release the card through infra bookkeeping (PR1#2)
+  // instead of stranding it in_progress; pending comments stay pending.
+  try {
+    const hooks = ensureWorktreeHooks(ctx.worktreePath);
+    if (hooks.action === "preserved") {
+      // Surface in the run log rather than silently clobbering (M6 policy).
+      // `.rea-context` may not exist on a fresh worktree (PR1#11).
+      mkdirSync(join(ctx.worktreePath, ".rea-context"), { recursive: true });
+      appendFileSync(
+        join(ctx.worktreePath, ".rea-context", "dispatch.log"),
+        `note: preserved existing ${hooks.path} (differing local override)\n`,
+        "utf8",
+      );
+    }
+  } catch (cause) {
+    const released = releaseSetupFailure({
+      db,
+      cache,
+      cardId,
+      agent: agentName,
+      attemptNo: scalarCount(cache.maxAttemptNo, cardId) + 1,
+      infraCount,
+      retryLimit: ctx.retryLimit,
+      reason: `setup (hooks) failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      now,
+      startedAt: now(),
+    });
+    return {
+      cardId,
+      projectId: ctx.projectId,
+      started: true,
+      attempts: attemptsMade + 1,
+      bundleSha256s,
+      agent: agentName,
+      worktreePath: ctx.worktreePath,
+      branchName: ctx.branchName,
+      failureClass: "infra",
+      outcome: released.outcome,
+    };
   }
 
   for (;;) {
@@ -779,26 +1216,63 @@ async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
     const feedback: { gateStderr?: string; agentLogTail?: string } = {};
     if (gateStderrTail !== undefined) feedback.gateStderr = gateStderrTail;
     if (agentLogTail !== undefined) feedback.agentLogTail = agentLogTail;
-    // Unconsumed diff_comments are always folded in + consumed by the
-    // assembler (exactly once, D21) — including plain first runs, so a
-    // comment written while the card sat in `ready` is not stranded.
-    const bundle = assembleBundle(db, cardId, ctx.worktreePath, config, feedback);
-    bundleSha256s.push(bundle.bundleSha256);
-    const promptText = readFileSync(bundle.promptPath, "utf8");
+    // Unconsumed diff_comments are folded in by the assembler but NOT
+    // consumed until the agent actually starts (PR1#2): setup failures
+    // below leave them pending for the retry, never lost.
+    let bundle: ReturnType<typeof assembleBundle>;
+    let promptText: string;
+    let logPath: string;
+    try {
+      bundle = assembleBundle(db, cardId, ctx.worktreePath, config, feedback);
+      bundleSha256s.push(bundle.bundleSha256);
+      promptText = readFileSync(bundle.promptPath, "utf8");
 
-    const logPath = join(
-      config.dataDir,
-      "logs",
-      logDirSegment(cardId),
-      `attempt-${attemptNo}.ndjson`,
-    );
-    mkdirSync(dirname(logPath), { recursive: true });
-    writeFileSync(
-      logPath,
-      `${JSON.stringify({ event: "attempt_start", cardId, attemptNo, bundleSha256: bundle.bundleSha256, agent: agentName, startedAt })}\n`,
-      "utf8",
-    );
+      logPath = join(config.dataDir, "logs", logDirSegment(cardId), `attempt-${attemptNo}.ndjson`);
+      mkdirSync(dirname(logPath), { recursive: true });
+      writeFileSync(
+        logPath,
+        `${JSON.stringify({ event: "attempt_start", cardId, attemptNo, bundleSha256: bundle.bundleSha256, agent: agentName, startedAt })}\n`,
+        "utf8",
+      );
+    } catch (cause) {
+      const released = releaseSetupFailure({
+        db,
+        cache,
+        cardId,
+        agent: agentName,
+        attemptNo,
+        infraCount,
+        retryLimit: ctx.retryLimit,
+        reason: `setup (bundle/log) failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        now,
+        startedAt,
+      });
+      infraCount = released.infraAfter;
+      attemptsMade += 1;
+      if (released.outcome === "requeued" && attemptsMade < RUN_CARD_MAX_ATTEMPTS) {
+        // Retry the setup immediately (infra budget permitting).
+        transitionCard(db, cardId, "in_progress");
+        continue;
+      }
+      return {
+        cardId,
+        projectId: ctx.projectId,
+        started: true,
+        attempts: attemptsMade,
+        bundleSha256s,
+        agent: agentName,
+        worktreePath: ctx.worktreePath,
+        branchName: ctx.branchName,
+        failureClass: "infra",
+        outcome: released.outcome,
+      };
+    }
 
+    // The agent is about to stream: NOW the folded comments are
+    // consumed (bundle on disk + agent starting — PR1#2).
+    bundle.consumeComments?.();
+
+    const seenEvents: AgentEvent[] = [];
     const { terminal, thrownMessage } = await streamAgentAttempt({
       runner,
       promptText,
@@ -808,8 +1282,47 @@ async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
       bundleSha256: bundle.bundleSha256,
       logPath,
       opts,
+      onEventExtra: (e) => seenEvents.push(e),
     });
-    maybeRecordTranscript(runner, config.dataDir, bundle.bundleSha256);
+
+    // PR1#10: a transcript-recording failure is visible in the attempt
+    // log but NEVER skips the gate or the attempt row.
+    const recorded = maybeRecordTranscript(runner, config.dataDir, bundle.bundleSha256);
+    if (!recorded.ok) {
+      try {
+        appendFileSync(
+          logPath,
+          `${JSON.stringify({ type: "system", raw: { warning: `recordRun failed (non-fatal): ${recorded.error}` } })}\n`,
+          "utf8",
+        );
+      } catch {
+        // log append best-effort; the attempt row still persists below
+      }
+    }
+
+    // PR1#20 fallback: a live Stage-1 agent that only EMITTED its JSON
+    // report (never called rea_propose_symbol) still lands a proposal
+    // via the registry — but only when no pending proposal exists yet
+    // (the MCP path / StubRunner already submitted one).
+    const cardStage = (cache.cardStage.get(cardId) as { stage: number } | null)?.stage ?? 1;
+    if (cardStage === 1 && terminal !== undefined && terminal.type !== "error") {
+      const pending = scalarCount(cache.pendingProposalsByCard, cardId);
+      if (pending === 0) {
+        const reportJson = extractAgentReportJson(agentTextOf(seenEvents));
+        if (reportJson !== null) {
+          const verdict = submitFallbackProposal({ db, cardId, reportJson });
+          try {
+            appendFileSync(
+              logPath,
+              `${JSON.stringify({ type: "system", raw: { fallback_proposal: verdict } })}\n`,
+              "utf8",
+            );
+          } catch {
+            // best-effort diagnostic only
+          }
+        }
+      }
+    }
 
     const finishedAt = now();
     const { failureClass, gateJson, gateTail } = await classifyAttemptOutcome({
@@ -853,6 +1366,82 @@ async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
     };
 
     if (failureClass === null) {
+      // Stage 2 (PR1#12): the validated artifact must be COMMITTED on
+      // the card branch before in_review, so approval merges content
+      // instead of force-removing the only (untracked) copy.
+      const stageRow = cache.cardStage.get(cardId) as { stage: number } | null;
+      if (stageRow?.stage === 2) {
+        let targetFile: string | null = null;
+        try {
+          const task = JSON.parse(readFileSync(bundle.taskJsonPath, "utf8")) as {
+            output_contract?: { target_file_path?: unknown };
+          };
+          targetFile =
+            typeof task.output_contract?.target_file_path === "string"
+              ? task.output_contract.target_file_path
+              : null;
+        } catch {
+          targetFile = null;
+        }
+        if (targetFile !== null) {
+          let committed = false;
+          let commitError = "";
+          try {
+            committed = await commitStage2Artifact({
+              worktreePath: ctx.worktreePath,
+              branchName: ctx.branchName,
+              targetFile,
+            });
+          } catch (cause) {
+            commitError = cause instanceof Error ? cause.message : String(cause);
+          }
+          const present =
+            committed && commitError === ""
+              ? await artifactInBranch(
+                  // repo root for cat-file: the worktree itself resolves
+                  // the same branch refs.
+                  ctx.worktreePath,
+                  ctx.branchName,
+                  targetFile,
+                )
+              : false;
+          if (!present) {
+            // No artifact in the branch: never in_review with a
+            // merge-nothing branch. Route as infra (setup-class
+            // failure) so the card retries instead of stranding.
+            const released = releaseAfterPass({
+              db,
+              cardId,
+              attemptNo,
+              agent: agentName,
+              infraCount,
+              retryLimit: ctx.retryLimit,
+              reason:
+                commitError.length > 0
+                  ? `stage2 artifact commit failed: ${commitError}`
+                  : `stage2 artifact ${targetFile} not committed on branch ${ctx.branchName}`,
+              now,
+              startedAt,
+              logPath,
+            });
+            infraCount = released.infraAfter;
+            if (released.outcome === "requeued" && attemptsMade < RUN_CARD_MAX_ATTEMPTS) {
+              transitionCard(db, cardId, "in_progress");
+              continue;
+            }
+            return { ...baseReport, outcome: released.outcome, failureClass: "infra" };
+          }
+        }
+      }
+      // PR1 W3 #18 wiring (orchestrator): snapshot approved callee
+      // name/signature BEFORE in_review so approval can detect a callee
+      // renamed/signed after this run (calleeSignaturesChangedSince).
+      // Best-effort: snapshot failure must never block a passing run.
+      try {
+        snapshotCalleeSignatures(db, cardId);
+      } catch {
+        // snapshot is advisory until approval consults it; ignore.
+      }
       transitionCard(db, cardId, "in_review");
       return { ...baseReport, outcome: "in_review" };
     }
@@ -866,10 +1455,13 @@ async function runDispatchLoop(ctx: DispatchLoopCtx): Promise<RunReport> {
     agentLogTail = logTailFromFile(logPath);
     if (infraCount < ctx.retryLimit && attemptsMade < RUN_CARD_MAX_ATTEMPTS) {
       transitionCard(db, cardId, "ready");
-      if (!canStart(db, ctx.projectId, ctx.maxConcurrency)) {
+      // PR1 W3 #23 wiring (orchestrator): transactional claim re-checks
+      // capacity atomically; losing the slot here leaves the card ready
+      // (requeued), never half-started.
+      const retryClaim = claimCard(db, cardId, { maxConcurrency: ctx.maxConcurrency });
+      if (!retryClaim.claimed) {
         return { ...baseReport, outcome: "requeued" };
       }
-      transitionCard(db, cardId, "in_progress");
       continue;
     }
     transitionCard(db, cardId, "parked");

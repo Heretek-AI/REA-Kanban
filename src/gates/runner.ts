@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
+import { killProcessTree, SETSID_PREFIX } from "../agents/shared";
 import type { ReaConfig } from "../config";
 
 /**
@@ -228,7 +229,7 @@ async function runArgv(
     stdin: unknown;
   };
   try {
-    proc = Bun.spawn(argv, {
+    proc = Bun.spawn([...SETSID_PREFIX, ...argv], {
       cwd,
       ...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
       stdout: "pipe",
@@ -252,35 +253,77 @@ async function runArgv(
     writer.end();
   }
   let timedOut = false;
+  let killEscalation: ReturnType<typeof setTimeout> | null = null;
+  const treeRef = {
+    kill(s?: number | string): void {
+      (proc as unknown as { kill(signal?: number | string): void }).kill(s);
+    },
+    pid: proc.pid,
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    try {
-      (proc as unknown as { kill(s?: number | string): void }).kill("SIGTERM");
-    } catch {
-      // already exited
-    }
-    setTimeout(() => {
-      try {
-        (proc as unknown as { kill(s?: number | string): void }).kill("SIGKILL");
-      } catch {
-        // already exited
-      }
-    }, 2_000);
+    // Kill the whole process tree (the child runs under setsid, so
+    // the group kill reaches descendants that hold the pipes open);
+    // escalate to SIGKILL after a grace period. Independent of the
+    // drain below — a descendant holding stdout open must not hang
+    // this runner forever (bounded cleanup wait follows).
+    void killProcessTree(treeRef, "SIGTERM").then(() => {
+      killEscalation = setTimeout(() => {
+        void killProcessTree(treeRef, "SIGKILL");
+      }, 2_000);
+    });
   }, opts.timeoutMs);
   try {
-    const [stdout, stderr] = await Promise.all([
+    const drains = Promise.all([
       new Response(proc.stdout as unknown as ReadableStream<Uint8Array>).text(),
       new Response(proc.stderr as unknown as ReadableStream<Uint8Array>).text(),
     ]);
+    // Bounded wait: if descendants keep the pipes open past the KILL
+    // escalation, stop waiting and report what arrived (the timer
+    // above guarantees the tree was TERM→KILLed).
+    const [stdout, stderr] = await Promise.race([
+      drains,
+      new Promise<readonly [string, string]>((resolvePromise) =>
+        setTimeout(() => resolvePromise(["", ""] as const), opts.timeoutMs + 15_000),
+      ),
+    ]);
     const exitCode = await proc.exited;
+    // (#2/#7) Under setsid, a missing binary reports as setsid exit 127
+    // rather than a spawn throw — surface it as a spawn error so the
+    // caller classifies ENOENT as infra (same as direct spawn).
+    if (SETSID_PREFIX.length > 0 && exitCode === 127 && stderr.includes("failed to execute")) {
+      return {
+        stdout,
+        stderr,
+        exitCode,
+        timedOut,
+        spawnError: `spawn ${argv[0]} ENOENT`,
+      };
+    }
     return { stdout, stderr, exitCode, timedOut, spawnError: null };
   } finally {
     clearTimeout(timer);
+    if (killEscalation !== null) clearTimeout(killEscalation);
   }
 }
 
+/**
+ * Under the setsid wrapper a missing binary does not throw at
+ * spawn — setsid exits 127 with `failed to execute …` on stderr.
+ * Map that back to a spawn error so ENOENT classifies as infra
+ * exactly like a direct-spawn failure.
+ */
+function setsidSpawnError(argv0: string, r: ArgvResult): string | null {
+  if (SETSID_PREFIX.length === 0) return null;
+  if (r.exitCode === 127 && r.stderr.includes(`failed to execute ${argv0}`)) {
+    return `spawn ${argv0} ENOENT`;
+  }
+  return null;
+}
+
 function toCheck(name: string, r: ArgvResult, kindOnFail: FailureKind): GateCheckResult {
-  const ok = r.spawnError === null && !r.timedOut && r.exitCode === 0;
+  const spawnErr = r.spawnError ?? setsidSpawnError(name.split(":").pop() ?? name, r);
+  const ok = spawnErr === null && !r.timedOut && r.exitCode === 0;
   const check: GateCheckResult = {
     name,
     ok,
@@ -292,16 +335,16 @@ function toCheck(name: string, r: ArgvResult, kindOnFail: FailureKind): GateChec
     check.failureClass = classifyFailure({
       kind: kindOnFail,
       timedOut: r.timedOut,
-      spawnError: r.spawnError,
+      spawnError: spawnErr,
       exitCode: r.exitCode,
       checkName: name,
-      message: r.spawnError ?? r.stderr,
+      message: spawnErr ?? r.stderr,
     });
     // classifyFailure prefers explicit kind; the automatic signals
     // (timeout/spawn) must win over the nominal kind mapping.
     if (r.timedOut) check.failureClass = "infra";
-    else if (r.spawnError !== null) check.failureClass = "infra";
-    if (r.spawnError !== null) check.note = `spawn failed: ${r.spawnError}`;
+    else if (spawnErr !== null) check.failureClass = "infra";
+    if (spawnErr !== null) check.note = `spawn failed: ${spawnErr}`;
   }
   return check;
 }
@@ -312,28 +355,43 @@ function toCheck(name: string, r: ArgvResult, kindOnFail: FailureKind): GateChec
  * only. Never installs tools; never shells out.
  */
 export async function runQualityGate(
-  worktreePath: string,
+  worktreePathInput: string,
   config: ReaConfig,
   opts: GateRunOptions = {},
 ): Promise<GateResult> {
+  // Absolute resolution at entry: every cwd / `git -C` /
+  // CLAUDE_PROJECT_DIR use below inherits this value, so a relative
+  // caller path can never silently break against a different cwd.
+  const worktreePath = resolve(worktreePathInput);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_GATE_TIMEOUT_MS;
   const checks: GateCheckResult[] = [];
 
-  // (a) No staged .rea-context/ — git argv.
+  // (a) No staged .rea-context/ — git argv. `-z` gives NUL-delimited
+  // raw pathnames (no display quoting): a non-ASCII name such as
+  // `.rea-context/café.txt` is reported verbatim, so the segment
+  // check below cannot be bypassed by quoting.
   {
     const r = await runArgv(
-      ["git", "-C", worktreePath, "diff", "--cached", "--name-only"],
+      ["git", "-C", worktreePath, "diff", "--cached", "--name-only", "-z"],
       worktreePath,
       { timeoutMs },
     );
-    if (r.spawnError !== null || r.timedOut) {
-      checks.push(toCheck("no-staged-rea-context", r, "gate_rejection"));
+    if (r.spawnError !== null || r.timedOut || r.exitCode !== 0) {
+      const failed = toCheck("no-staged-rea-context", r, "gate_rejection");
+      if (r.exitCode !== 0 && r.spawnError === null && !r.timedOut) {
+        failed.note = `git diff --cached failed (exit ${r.exitCode}): ${r.stderr.trim().slice(0, 500)}`;
+      }
+      checks.push(failed);
     } else {
-      const staged = r.stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0);
-      const offending = staged.filter((p) => p.startsWith(".rea-context/") || p === ".rea-context");
+      // NUL records; exact segment check per the path-containment
+      // rule (rel!=="" && rel!==".." && !startsWith(".."+sep) &&
+      // !isAbsolute). `.rea-context/café` must match: the first
+      // segment is `.rea-context`.
+      const staged = r.stdout.split("\0").filter((p) => p.length > 0 && !p.startsWith('"'));
+      const offending = staged.filter((p) => {
+        if (isAbsolute(p) || p === ".." || p.startsWith(`..${sep}`)) return true;
+        return p === ".rea-context" || p.startsWith(".rea-context/");
+      });
       if (offending.length > 0) {
         checks.push({
           name: "no-staged-rea-context",

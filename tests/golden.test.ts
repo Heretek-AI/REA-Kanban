@@ -47,8 +47,8 @@ const SKILL_DIR = join(import.meta.dir, "..", "src", "context", "skill");
 
 // Pinned at M10 delivery. Changing a skill file MUST change these
 // constants in the same commit (that is the point of the pin).
-const SKILL_FULL_SHA256 = "f078ae0cefc1f711bff5e4ca01736c4bbbd204bf69b6c21f24d2d3765bd25ef6";
-const SKILL_DEEP_SHA256 = "2b03f57745904d62eff025e0a368349388a7fa1f5f86d02ba640c4f8fa3cef25";
+const SKILL_FULL_SHA256 = "caa5c8370426b0bcd5291cdb4f079de8c6cffea363f149fb38777d06f6fd65c9";
+const SKILL_DEEP_SHA256 = "e38537b9548d31615505f6a4b2a133c6c683ff0eede54bfc010d28b4dfd0c653";
 
 const TS = "2026-12-09T00:00:00.000Z";
 
@@ -220,8 +220,9 @@ describe("golden transcript replay (ReplayRunner, zero model calls)", () => {
     expect((events[0] as Extract<AgentEvent, { type: "text" }>).text).toContain(
       "stub: proposing hash_HashString",
     );
+    // PR1 W1 #7: stub anchors are offset-only ("guess") → capped 0.5.
     expect((events[1] as Extract<AgentEvent, { type: "text" }>).text).toContain(
-      "computed confidence 1",
+      "computed confidence 0.5",
     );
     const done = events[2] as Extract<AgentEvent, { type: "done" }>;
     expect(done.reason).toBe("stop");

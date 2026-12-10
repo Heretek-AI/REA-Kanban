@@ -31,5 +31,10 @@
         "noExcessiveCognitiveComplexity": "warn"
       }
     }
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
   }
 }

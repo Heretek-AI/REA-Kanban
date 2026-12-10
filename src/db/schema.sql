@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS task_attempts (
   attempt_no INTEGER NOT NULL, agent TEXT NOT NULL,
   started_at TEXT NOT NULL, finished_at TEXT,
   exit_code INTEGER, gate_json TEXT, log_path TEXT,
-  failure_class TEXT CHECK (failure_class IN ('infra','code',NULL)),
+  failure_class TEXT CHECK (failure_class IN ('infra','code')),
   UNIQUE (card_id, attempt_no)
 ) STRICT;
 

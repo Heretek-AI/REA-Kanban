@@ -105,14 +105,24 @@ export function parseUnifiedDiff(diff: string): DiffLine[] {
   let filePath: string | null = null;
   let oldNo = 0;
   let newNo = 0;
+  // (#39) Header recognition only OUTSIDE hunks: a `+++`/`---` line
+  // inside a hunk is content (`+++ counter;`), not a file header.
+  // Deletions (`+++ /dev/null`) take the path from the preceding
+  // `--- a/<path>` header instead of null.
+  let inHunk = false;
+  let pendingOldPath: string | null = null;
+  const stripPrefix = (header: string, prefix: string): string =>
+    header.startsWith(prefix) ? header.slice(prefix.length) : header;
   for (const rawLine of diff.split("\n")) {
-    if (rawLine.startsWith("+++ ")) {
+    if (!inHunk && rawLine.startsWith("+++ ")) {
       const header = rawLine.slice(4).trim();
-      filePath = header.startsWith("b/") ? header.slice(2) : header === "/dev/null" ? null : header;
+      filePath = header === "/dev/null" ? pendingOldPath : stripPrefix(header, "b/");
       out.push({ kind: "file", text: rawLine, newLineNo: null, oldLineNo: null, filePath });
       continue;
     }
-    if (rawLine.startsWith("--- ")) {
+    if (!inHunk && rawLine.startsWith("--- ")) {
+      const header = rawLine.slice(4).trim();
+      pendingOldPath = header === "/dev/null" ? null : stripPrefix(header, "a/");
       out.push({ kind: "file", text: rawLine, newLineNo: null, oldLineNo: null, filePath });
       continue;
     }
@@ -120,7 +130,15 @@ export function parseUnifiedDiff(diff: string): DiffLine[] {
     if (hunk?.[1] !== undefined && hunk[2] !== undefined) {
       oldNo = Number(hunk[1]);
       newNo = Number(hunk[2]);
+      inHunk = true;
       out.push({ kind: "hunk", text: rawLine, newLineNo: null, oldLineNo: null, filePath });
+      continue;
+    }
+    // A new file header block ends the previous hunk.
+    if (!inHunk && rawLine.startsWith("diff --git ")) {
+      out.push({ kind: "file", text: rawLine, newLineNo: null, oldLineNo: null, filePath: null });
+      filePath = null;
+      pendingOldPath = null;
       continue;
     }
     if (rawLine.startsWith("+")) {
@@ -276,6 +294,70 @@ function ReportTab({ detail }: { detail: CardDetail }): React.JSX.Element {
         {str(p.summary).length > 0 ? (
           <p className="mt-1 text-[11px] text-zinc-400">{str(p.summary)}</p>
         ) : null}
+        {/* (#29) Report fields the drawer previously dropped:
+            algorithm notes, types, and evidence anchors. */}
+        {str(p.algorithm_notes ?? p.algorithmNotes).length > 0 ? (
+          <div className="mt-1">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+              Algorithm notes
+            </p>
+            <p className="whitespace-pre-wrap text-[11px] text-zinc-400">
+              {str(p.algorithm_notes ?? p.algorithmNotes)}
+            </p>
+          </div>
+        ) : null}
+        {str(p.types_json ?? p.typesJson).length > 0 &&
+        str(p.types_json ?? p.typesJson) !== "{}" ? (
+          <div className="mt-1">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500">Types</p>
+            <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-zinc-950 p-1.5 font-mono text-[10px] text-zinc-400">
+              {str(p.types_json ?? p.typesJson)}
+            </pre>
+          </div>
+        ) : null}
+        {(() => {
+          const ev = p.evidence_json ?? p.evidence;
+          let anchors: Array<Record<string, unknown>> = [];
+          if (typeof ev === "string" && ev.length > 0) {
+            try {
+              const parsed = asRecord(JSON.parse(ev) as unknown);
+              const list = Array.isArray(parsed.anchors) ? parsed.anchors : [];
+              anchors = list.filter(
+                (a): a is Record<string, unknown> => typeof a === "object" && a !== null,
+              );
+            } catch {
+              anchors = [];
+            }
+          } else if (typeof ev === "object" && ev !== null && !Array.isArray(ev)) {
+            const list = (ev as Record<string, unknown>).anchors;
+            if (Array.isArray(list)) {
+              anchors = list.filter(
+                (a): a is Record<string, unknown> => typeof a === "object" && a !== null,
+              );
+            }
+          }
+          if (anchors.length === 0) return null;
+          return (
+            <div className="mt-1">
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500">
+                Evidence anchors ({anchors.length})
+              </p>
+              <ul className="font-mono text-[10px] text-zinc-400">
+                {anchors.map((a) => (
+                  <li
+                    key={`${str(a.binary_sha256)}@${str(a.address)}:${str(a.string_xref)}:${str(a.rtype_va)}`}
+                    className="truncate"
+                  >
+                    {str(a.binary_sha256).slice(0, 12)}… @ {str(a.address)} · off{" "}
+                    {typeof a.disasm_offset === "number" ? a.disasm_offset : "—"}
+                    {str(a.string_xref).length > 0 ? ` · xref ${str(a.string_xref)}` : ""}
+                    {str(a.rtype_va).length > 0 ? ` · rtype ${str(a.rtype_va)}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          );
+        })()}
         {str(p.conflict_reason).length > 0 ? (
           <p className="mt-1 text-[11px] text-red-300">{str(p.conflict_reason)}</p>
         ) : null}
@@ -395,7 +477,15 @@ function DiffTab({
   const [comments, setComments] = useState<CardDiffComment[]>(detail.comments);
   const [active, setActive] = useState<{ filePath: string; lineNo: number } | null>(null);
   const [draft, setDraft] = useState("");
-  const lines = useMemo(() => parseUnifiedDiff(detail.diff), [detail.diff]);
+  // (#11) Committed branch content (vs merge-base) is the primary
+  // diff; uncommitted worktree edits render as a separate section.
+  // Legacy `diff` field = committed for compat.
+  const committedSource = detail.committedDiff ?? detail.diff;
+  const lines = useMemo(() => parseUnifiedDiff(committedSource), [committedSource]);
+  const uncommittedLines = useMemo(
+    () => parseUnifiedDiff(detail.uncommittedDiff ?? ""),
+    [detail.uncommittedDiff],
+  );
 
   // Keep the local comment list in sync when the parent refetches detail.
   useEffect(() => {
@@ -437,7 +527,7 @@ function DiffTab({
     }
   }
 
-  if (detail.diff.length === 0) {
+  if (committedSource.length === 0 && (detail.uncommittedDiff ?? "").length === 0) {
     return (
       <div className="space-y-2">
         <p className="text-sm text-zinc-500">
@@ -556,6 +646,32 @@ function DiffTab({
           );
         })}
       </div>
+      {uncommittedLines.length > 0 &&
+      uncommittedLines.some((l) => l.kind === "add" || l.kind === "del") ? (
+        <section>
+          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-amber-300">
+            Uncommitted changes (not on the branch yet)
+          </h4>
+          <div className="overflow-x-auto rounded border border-amber-900 bg-zinc-950 font-mono text-[11px]">
+            {uncommittedLines.map((line) => (
+              <div
+                key={`${line.kind}-${line.filePath ?? ""}-${line.newLineNo ?? line.oldLineNo ?? ""}-${line.text.slice(0, 24)}`}
+                className={`px-2 py-0.5 whitespace-pre-wrap break-all ${
+                  line.kind === "add"
+                    ? "bg-emerald-950/40 text-emerald-200"
+                    : line.kind === "del"
+                      ? "bg-red-950/40 text-red-200"
+                      : line.kind === "hunk" || line.kind === "file"
+                        ? "bg-zinc-900 text-zinc-400"
+                        : "text-zinc-300"
+                }`}
+              >
+                {line.text}
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
       {comments.length > 0 ? <CommentList comments={comments} /> : null}
     </div>
   );
@@ -633,6 +749,17 @@ function LogTab({ detail }: { detail: CardDetail }): React.JSX.Element {
           {
             key: `ws-${counter.current}`,
             text: `run finished: ${event.outcome} → ${event.status}`,
+          },
+        ]);
+      } else if (event.type === "ws_gap") {
+        // (#37) Reconnect gap indicator: events may have been missed
+        // while the card tap was down.
+        counter.current += 1;
+        setStream((prev) => [
+          ...prev.slice(-199),
+          {
+            key: `ws-${counter.current}`,
+            text: `⚠ log stream disconnected — events may have been missed (reconnecting to ${event.topic})`,
           },
         ]);
       }

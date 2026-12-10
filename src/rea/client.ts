@@ -251,9 +251,12 @@ export class ReaMcpClient {
 
   /** Pump stdout lines into the id-keyed buffer until EOF. */
   private async pumpReader(): Promise<void> {
+    // PR1 #12: ONE streaming decoder for the session — a fresh decoder per
+    // chunk mangles multi-byte UTF-8 split across chunk boundaries.
+    const decoder = new TextDecoder();
     try {
       for await (const chunk of this.reader as AsyncIterable<Uint8Array>) {
-        this.readBuffer += new TextDecoder().decode(chunk);
+        this.readBuffer += decoder.decode(chunk, { stream: true });
         let nl = this.readBuffer.indexOf("\n");
         while (nl !== -1) {
           const line = this.readBuffer.slice(0, nl).trim();
@@ -271,6 +274,8 @@ export class ReaMcpClient {
           nl = this.readBuffer.indexOf("\n");
         }
       }
+      // Flush any partial multi-byte tail held by the streaming decoder.
+      this.readBuffer += decoder.decode();
     } catch {
       // Reader torn down on close(); pending requests time out / fail.
     }
@@ -292,6 +297,13 @@ export class ReaMcpClient {
     for (;;) {
       const hit = this.buffered.get(id);
       if (hit !== undefined) {
+        // PR1 #14: a buffered reply that landed after the deadline must
+        // not be returned as success — the deadline check comes first.
+        if (Date.now() > deadline) {
+          this.buffered.delete(id);
+          await this.killGroup();
+          throw new Error(`REA MCP ${method} timed out after ${this.timeoutMs}ms (id=${id})`);
+        }
         this.buffered.delete(id);
         return hit;
       }
@@ -314,7 +326,13 @@ export class ReaMcpClient {
     await stdin.flush();
   }
 
-  /** Kill the subprocess (and its container-side `rea mcp` process group). */
+  /**
+   * Kill the subprocess (and its container-side `rea mcp` process group).
+   * PR1 #15: BOUNDED cleanup — TERM, grace period, then KILL — so a wedged
+   * server can never hang the caller on `proc.exited`/stream drains.
+   * (Process-GROUP creation itself is the W4/shared.ts lane; this bounds
+   * only the client-side teardown.)
+   */
   async killGroup(): Promise<void> {
     this.closed = true;
     try {
@@ -323,23 +341,35 @@ export class ReaMcpClient {
       // already closed
     }
     try {
-      this.proc.kill();
+      this.proc.kill(15); // SIGTERM (Bun spawn kill takes signal numbers)
     } catch {
       // already exited
     }
-    try {
-      await this.proc.exited;
-    } catch {
-      // ignore
+    const EXIT_WAIT_MS = 2_000;
+    const KILL_WAIT_MS = 2_000;
+    const exitedInTime = await Promise.race([
+      this.proc.exited.then(
+        () => true,
+        () => true,
+      ),
+      Bun.sleep(EXIT_WAIT_MS).then(() => this.proc.exitCode !== null),
+    ]);
+    if (!exitedInTime && this.proc.exitCode === null) {
+      try {
+        this.proc.kill(9); // SIGKILL (grace elapsed)
+      } catch {
+        // already exited
+      }
+      await Promise.race([this.proc.exited.catch(() => undefined), Bun.sleep(KILL_WAIT_MS)]);
     }
-    // Drain stderr so a wedged server cannot block on a full pipe.
+    // Drain stderr so a wedged server cannot block on a full pipe — bounded.
     try {
-      await new Response(this.proc.stderr).text();
+      await Promise.race([new Response(this.proc.stderr).text(), Bun.sleep(1_000)]);
     } catch {
       // ignore
     }
     if (this.readDone !== null) {
-      await this.readDone.catch(() => undefined);
+      await Promise.race([this.readDone.catch(() => undefined), Bun.sleep(1_000)]);
     }
   }
 
@@ -360,8 +390,15 @@ export class ReaMcpClient {
   /** MCP `tools/list` — the live catalog (274 tools in the pinned image). */
   async listTools(): Promise<unknown> {
     const response = await this.request("tools/list", {});
-    const result = (response as { result?: unknown }).result;
-    return result;
+    // PR1 #13: decode the JSON-RPC error envelope exactly like callTool —
+    // never resolve `undefined` on a server-side failure.
+    const envelope = response as { result?: unknown; error?: { message?: string } };
+    if (envelope.error !== undefined) {
+      throw new Error(
+        `REA MCP tools/list JSON-RPC error: ${envelope.error.message ?? JSON.stringify(envelope.error)}`,
+      );
+    }
+    return envelope.result;
   }
 
   /**
@@ -398,6 +435,12 @@ export class ReaMcpClient {
     for (;;) {
       const hit = this.buffered.get(id);
       if (hit !== undefined) {
+        // PR1 #14: buffered-after-deadline replies are timeouts, not hits.
+        if (Date.now() > deadline) {
+          this.buffered.delete(id);
+          await this.killGroup();
+          throw new Error(`REA MCP tool ${name} timed out after ${effective}ms (id=${id})`);
+        }
         this.buffered.delete(id);
         const envelope = hit as { result?: unknown; error?: { message?: string } };
         if (envelope.error !== undefined) {

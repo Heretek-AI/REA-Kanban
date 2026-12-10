@@ -174,6 +174,10 @@ export class StubRunner implements AgentRunner {
       type: "text",
       text: `stub: proposing ${name} for ${task.canonical_key} from ${instances.length} instance(s)`,
     };
+    if (this.aborted) {
+      yield { type: "error", message: "stub run aborted", failureClass: "infra" };
+      return;
+    }
 
     // Deterministic proposal id + timestamp (same bundle ⇒ same row).
     // Idempotency: if THIS deterministic proposal is already stored
@@ -191,6 +195,10 @@ export class StubRunner implements AgentRunner {
         type: "text",
         text: `stub: proposal ${existing.id} pending (computed confidence ${existing.confidence})`,
       };
+      if (this.aborted) {
+        yield { type: "error", message: "stub run aborted", failureClass: "infra" };
+        return;
+      }
       if (task.stage === 2) {
         const contract = task.output_contract ?? {};
         const relPath =
@@ -265,6 +273,10 @@ export class StubRunner implements AgentRunner {
       type: "text",
       text: `stub: proposal ${result.proposalId} pending (computed confidence ${result.computedConfidence})`,
     };
+    if (this.aborted) {
+      yield { type: "error", message: "stub run aborted", failureClass: "infra" };
+      return;
+    }
 
     // Stage 2: write the deterministic stub file named by the contract.
     if (task.stage === 2) {

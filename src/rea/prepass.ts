@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PREPASS_PINS } from "../config";
 import {
@@ -22,8 +23,12 @@ import {
  *   2. the pinned scratch binary `.scratch/tools/unstrip` resolved
  *      relative to the repo root (`process.cwd()`),
  *   3. `which unstrip` on PATH.
- * The pinned binary's SHA-256 is re-verified before spawn when resolvable
- * via the scratch path (`PREPASS_PINS.unstrip.binarySha256`).
+ * The resolved binary's SHA-256 is verified against
+ * `PREPASS_PINS.unstrip.binarySha256` before EVERY spawn (PR1 #8: env,
+ * scratch, and PATH resolutions alike — a tampered/swapped binary is
+ * never auto-approved into the D22 symbol trust path). The bare PATH name
+ * `"unstrip"` is resolved to an absolute file first; if it cannot be
+ * resolved to a file, verification fails closed.
  */
 
 export type FunctionOrigin = "own" | "stdlib" | "runtime" | "vendor";
@@ -199,7 +204,15 @@ function isCompilerGenerated(symbol: string): boolean {
   return symbol.startsWith("type:.") || symbol.startsWith("go:");
 }
 
-/** Main-module (or `main` package) symbols are the project's own code. */
+/**
+ * Main-module (or `main` package) symbols are the project's own code.
+ * PR1 #10: PACKAGE-boundary compare on the symbol's package path (text
+ * before the last `.`): own iff the package path IS the module or sits
+ * under `<module>/…`. A bare prefix match misclassified sibling modules
+ * (`app.extra.Run` with mainModule `app` — package path `app.extra`,
+ * a different module) as own; the package-path rule keeps `app.Run`
+ * (root package) and `app/sub.Run` own while `app.extra.Run` is vendor.
+ */
 function isOwnSymbol(symbol: string, mainModule: string | null): boolean {
   if (symbol === "main" || symbol.startsWith("main.")) {
     return true;
@@ -207,11 +220,10 @@ function isOwnSymbol(symbol: string, mainModule: string | null): boolean {
   if (mainModule === null || mainModule.length === 0) {
     return false;
   }
-  return (
-    symbol === mainModule ||
-    symbol.startsWith(`${mainModule}/`) ||
-    symbol.startsWith(`${mainModule}.`)
-  );
+  if (symbol === mainModule) return true;
+  const lastDot = symbol.lastIndexOf(".");
+  const pkgPath = lastDot === -1 ? symbol : symbol.slice(0, lastDot);
+  return pkgPath === mainModule || pkgPath.startsWith(`${mainModule}/`);
 }
 
 /**
@@ -243,6 +255,50 @@ export function resolveUnstripBin(): string {
     return scratchPin;
   }
   return "unstrip";
+}
+
+/**
+ * Resolve a bare command name to an absolute file via PATH (first hit).
+ * Returns `null` when no PATH entry holds an executable file of that name.
+ */
+export function resolveOnPath(name: string): string | null {
+  if (name.includes("/")) return existsSync(name) ? name : null;
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(":")) {
+    if (dir.length === 0) continue;
+    const candidate = join(dir, name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** SHA-256 (hex) of a file's bytes — the pinned-artifact check input. */
+export function sha256OfFile(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+/**
+ * Verify the resolved unstrip binary against the pin (PR1 #8): EVERY
+ * resolution path (env / scratch / PATH) must hash to
+ * `PREPASS_PINS.unstrip.binarySha256` before `--info` runs. Returns the
+ * verified absolute path to spawn. Throws on unresolvable name or any
+ * digest mismatch — fail closed, never spawn unverified.
+ */
+export function verifyUnstripBin(bin: string): string {
+  const resolved = resolveOnPath(bin);
+  if (resolved === null) {
+    throw new Error(
+      `unstrip binary not resolvable for checksum verification: ${bin} (set UNSTRIP_BIN to the pinned binary)`,
+    );
+  }
+  const actual = sha256OfFile(resolved);
+  const expected = PREPASS_PINS.unstrip.binarySha256;
+  if (actual.toLowerCase() !== expected.toLowerCase()) {
+    throw new Error(
+      `unstrip checksum mismatch for ${resolved}: got sha256 ${actual}, pinned ${expected} (refusing to run an unverified pre-pass binary)`,
+    );
+  }
+  return resolved;
 }
 
 /** Run one argv array, capturing stdout (no shell). Throws on non-zero. */
@@ -329,14 +385,16 @@ export async function runPrepass(
   binaryPath: string,
   unstripBin = resolveUnstripBin(),
 ): Promise<PrepassResult> {
-  const infoText = await runCapture([unstripBin, "--info", binaryPath]);
+  // PR1 #8: checksum-verify the resolved binary before any spawn.
+  const verifiedBin = verifyUnstripBin(unstripBin);
+  const infoText = await runCapture([verifiedBin, "--info", binaryPath]);
   const { mainModule, goVersion } = parseUnstripInfo(infoText);
 
-  const functionsText = await runCapture([unstripBin, "-f", "json", binaryPath]);
+  const functionsText = await runCapture([verifiedBin, "-f", "json", binaryPath]);
   const doc = parseUnstripDocument(JSON.parse(functionsText) as unknown);
   const functions = normalizeUnstripDocument(doc, mainModule);
 
-  const xrefsText = await runCapture([unstripBin, "-f", "json", "--xrefs", binaryPath]);
+  const xrefsText = await runCapture([verifiedBin, "-f", "json", "--xrefs", binaryPath]);
   const xrefs = parseUnstripXrefs(JSON.parse(xrefsText) as unknown);
   const edges: PrepassEdge[] = xrefs.edges.map((e) => ({
     callerAddr: e.caller_addr,

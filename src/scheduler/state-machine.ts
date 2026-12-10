@@ -3,6 +3,7 @@ import type { ReaDb } from "../db/client";
 import {
   countCardsInProgress,
   getCard,
+  getSymbolByLogical,
   insertCard,
   listAllCallEdges,
   listCardsByProject,
@@ -67,10 +68,16 @@ export const CARD_STATUSES = [
 export type CardStatus = (typeof CARD_STATUSES)[number];
 export type CardStage = 1 | 2;
 
-/** from-status → legal to-statuses (§6.2 verbatim). */
+/**
+ * from-status → legal to-statuses (§6.2 verbatim) + PR1 #20's single
+ * documented addition: `ready→blocked`, driven ONLY by
+ * {@link demoteInconsistentReadyCards} (import-reconcile: a later binary
+ * import adds an unapproved outside-SCC callee to a card seeded `ready`
+ * against an incomplete graph). Spec §6.2 text updated in lockstep.
+ */
 export const LEGAL_TRANSITIONS: Readonly<Record<CardStatus, readonly CardStatus[]>> = {
   blocked: ["ready"],
-  ready: ["in_progress"],
+  ready: ["in_progress", "blocked"],
   in_progress: ["gate_failed", "ready", "parked", "in_review"],
   gate_failed: ["in_progress"],
   in_review: ["approved", "ready"],
@@ -90,6 +97,16 @@ export interface TransitionOptions {
   reviewerNote?: string;
   /** `updated_at` override (tests); defaults to the current ISO time. */
   now?: string;
+  /**
+   * PR1 #24: expected current status, checked INSIDE the transition
+   * transaction. The reject endpoint (W4/routes) passes
+   * `expectedFrom: "in_review"` so a card that moved meanwhile cannot be
+   * rejected blind (the old flow read `from` outside the txn, discarded
+   * the note semantics when the card was actually `blocked`, and
+   * reported a fabricated `from`). Omitting it preserves the scheduler's
+   * own optimistic transitions (blocked→ready etc. read `from` in-txn).
+   */
+  expectedFrom?: CardStatus;
 }
 
 /**
@@ -105,14 +122,48 @@ export function transitionCard(
   to: CardStatus,
   opts: TransitionOptions = {},
 ): SchedulerCardRow {
-  return withTx(reaDb, () => {
+  return withTx(reaDb, () => transitionCardInner(reaDb, cardId, to, opts));
+}
+
+/**
+ * The transition body (caller holds the transaction — see
+ * {@link transitionCard}/{@link claimCard}). PR1 #23/#24.
+ */
+function transitionCardInner(
+  reaDb: ReaDb,
+  cardId: string,
+  to: CardStatus,
+  opts: TransitionOptions,
+): SchedulerCardRow {
+  {
     const card = getCard(reaDb, cardId);
     if (card === null) {
       throw new Error(`Cannot transition unknown card: ${cardId}`);
     }
     const from = card.status as CardStatus;
+    // PR1 #24: expected-source check inside the same transaction.
+    if (opts.expectedFrom !== undefined && from !== opts.expectedFrom) {
+      throw new Error(
+        `Illegal card transition: ${from} -> ${to} (expected from ${opts.expectedFrom}, card is ${from})`,
+      );
+    }
     if (!isLegalTransition(from, to)) {
       throw new Error(`Illegal card transition: ${from} -> ${to}`);
+    }
+    // PR1 #22: Stage 2 may only claim/start once its Stage 1 is
+    // `approved` (D9) — enforced HERE so every claim path through
+    // transitionCard (present and future dispatchers) is guarded.
+    // (`ready→blocked` demotion is #20's import-reconcile edge, not a
+    // start; it never touches in_progress.)
+    if (to === "in_progress" && card.stage === 2) {
+      const stage1 = listCardsByProject(reaDb, card.project_id).find(
+        (c) => c.logical_function_id === card.logical_function_id && c.stage === 1,
+      );
+      if (stage1 === undefined || stage1.status !== "approved") {
+        throw new Error(
+          `Illegal card transition: ${from} -> ${to} (stage 2 requires stage 1 approved, stage1 is ${stage1?.status ?? "missing"})`,
+        );
+      }
     }
     const now = opts.now ?? new Date().toISOString();
     if (from === "in_review" && to === "ready") {
@@ -138,7 +189,7 @@ export function transitionCard(
       status: after.status,
       infra_retry_count: after.infra_retry_count,
     };
-  });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +209,59 @@ export function canStart(reaDb: ReaDb, projectId: string, maxConcurrency: number
   return countInProgress(reaDb, projectId) < maxConcurrency;
 }
 
+/** Outcome of a transactional claim ({@link claimCard}). */
+export type ClaimOutcome =
+  | { claimed: true; card: SchedulerCardRow }
+  | { claimed: false; reason: "at_capacity"; inProgress: number; maxConcurrency: number };
+
+/**
+ * Transactional claim (PR1 #23): capacity check + `ready→in_progress`
+ * (or `gate_failed→in_progress`, `stale→ready→in_progress`) inside ONE
+ * `BEGIN IMMEDIATE` — eliminating the check-then-act race where two
+ * dispatchers both pass `canStart` and both claim past the cap.
+ * Capacity-full returns a typed outcome (never throws). W2 CONTRACT:
+ * dispatch (`runner.ts`) must replace its `canStart` + `transitionCard`
+ * claim pair with this; until then the old pair remains racy (documented
+ * in NOTES PR1/W3 cross-lane notes).
+ */
+export function claimCard(
+  reaDb: ReaDb,
+  cardId: string,
+  opts: { maxConcurrency: number; now?: string },
+): ClaimOutcome {
+  if (!Number.isInteger(opts.maxConcurrency) || opts.maxConcurrency <= 0) {
+    throw new Error(
+      `claimCard: maxConcurrency must be a positive integer, got ${opts.maxConcurrency}`,
+    );
+  }
+  return reaDb.immediateTransaction((): ClaimOutcome => {
+    const card = getCard(reaDb, cardId);
+    if (card === null) {
+      throw new Error(`Cannot claim unknown card: ${cardId}`);
+    }
+    const inProgress = countCardsInProgress(reaDb, card.project_id);
+    if (inProgress >= opts.maxConcurrency) {
+      return {
+        claimed: false,
+        reason: "at_capacity",
+        inProgress,
+        maxConcurrency: opts.maxConcurrency,
+      };
+    }
+    const from = card.status as CardStatus;
+    if (from === "stale") {
+      // stale→ready is a real edge; land on ready first, then claim —
+      // still inside this transaction, so no other writer interleaves.
+      const now = opts.now ?? new Date().toISOString();
+      updateCardStatus(reaDb, cardId, "ready", now);
+    }
+    const claimed = transitionCardInner(reaDb, cardId, "in_progress", {
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+    });
+    return { claimed: true, card: claimed };
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Internal graph load (single pass; status changes never alter topology)
 // ---------------------------------------------------------------------------
@@ -167,6 +271,15 @@ interface LoadedGraph {
   logicalKeyOf: Map<string, string>;
   /** own logical ids (cards are seeded for these only, D6/D22). */
   ownIds: string[];
+  /**
+   * Non-own logical ids LACKING a prepass symbol (PR1 #19): they need
+   * review, so they are carded too — otherwise an own caller depending
+   * on them deadlocks forever (no card can ever approve them, and they
+   * never count approved). Non-own WITH prepass stays cardless (D22).
+   */
+  cardedNonOwnIds: string[];
+  /** origin per logical id (seed depth/classification decisions). */
+  originOf: Map<string, string>;
   /** D22 auto-resolved logical ids (count as approved, own no cards). */
   prepassIds: Set<string>;
   /** nodeKey(logical) → WaveInfo over the logical graph. */
@@ -178,6 +291,11 @@ interface LoadedGraph {
    * (self-loops/multi-instance edges collapsed; sorted, deduped).
    */
   outsideCallees: Map<string, string[]>;
+  /**
+   * logicalKey → ALL direct internal logical callees (incl. intra-SCC;
+   * PR1 #26 stale-cascade edges). Sorted, deduped.
+   */
+  directCallees: Map<string, string[]>;
   /** logicalKey → distinct internal logical callers (fan-in, D2). */
   fanIn: Map<string, number>;
   /** logicalKey → sorted SCC peer logical keys (includes self). */
@@ -269,48 +387,73 @@ function loadGraph(reaDb: ReaDb, projectId: string): LoadedGraph {
   }
 
   // SCC peers/membership keyed by logical id (unit-unlock sets).
+  // PR1 #25: ONE shared peers array + key set per sccId (the old code
+  // copied both per node — O(n²) memory on large SCCs). All members of
+  // an SCC share the same frozen-by-convention instances.
   const sccPeersByLogicalId = new Map<string, string[]>();
   const sccKeySetByLogicalId = new Map<string, Set<string>>();
-  const peersByNode = new Map<string, string[]>();
+  const peersBySccId = new Map<number, string[]>();
+  const keySetBySccId = new Map<number, Set<string>>();
   for (const [node, info] of Object.entries(waveByNode)) {
-    const peers = info.sccMembers.map((m) => keyOfNode.get(m) as string).sort();
-    peersByNode.set(node, peers);
-    const ownerKey = keyOfNode.get(node) as string;
-    sccKeySetByLogicalId.set(ownerKey, new Set(peers));
-    void ownerKey;
+    void node;
+    if (!peersBySccId.has(info.sccId)) {
+      const peers = info.sccMembers.map((m) => keyOfNode.get(m) as string).sort();
+      peersBySccId.set(info.sccId, peers);
+      keySetBySccId.set(info.sccId, new Set(peers));
+    }
   }
   for (const [logicalId, key] of logicalKeyOf) {
-    const peers = peersByNode.get(nodeKeyOf.get(key) as string);
+    const sccId = nodeWave.get(nodeKeyOf.get(key) as string)?.sccId;
+    if (sccId === undefined) continue;
+    const peers = peersBySccId.get(sccId);
+    const keySet = keySetBySccId.get(sccId);
     if (peers !== undefined) sccPeersByLogicalId.set(logicalId, peers);
+    if (keySet !== undefined) sccKeySetByLogicalId.set(key, keySet);
   }
 
   // Outside-SCC callees (per logical key) + fan-in (distinct callers).
+  // PR1 #17: ONE grouped pass over pairs (group by caller, keep callees
+  // whose SCC differs) instead of rescanning all pairs per logical
+  // (O(logicals × pairs)). Adjacency stays sorted.
   const outsideCallees = new Map<string, string[]>();
   const fanIn = new Map<string, number>();
   const callerSets = new Map<string, Set<string>>();
+  const calleesByCaller = new Map<string, Set<string>>();
   for (const p of pairs) {
     const callers = callerSets.get(p.calleeKey) ?? new Set<string>();
     callers.add(p.callerKey);
     callerSets.set(p.calleeKey, callers);
+    const callees = calleesByCaller.get(p.callerKey) ?? new Set<string>();
+    callees.add(p.calleeKey);
+    calleesByCaller.set(p.callerKey, callees);
   }
   for (const [calleeKey, callers] of callerSets) fanIn.set(calleeKey, callers.size);
+  const directCallees = new Map<string, string[]>();
   for (const k of keyList) {
-    const ownScc = sccKeySetByLogicalId.get(k) ?? new Set<string>([k]);
-    const out = new Set<string>();
-    for (const p of pairs) {
-      if (p.callerKey !== k) continue;
-      if (!ownScc.has(p.calleeKey)) out.add(p.calleeKey);
-    }
-    outsideCallees.set(k, [...out].sort());
+    const ownScc = sccKeySetByLogicalId.get(k);
+    const all = calleesByCaller.get(k) ?? new Set<string>();
+    directCallees.set(k, [...all].sort());
+    const out = [...all].filter((calleeKey) => ownScc === undefined || !ownScc.has(calleeKey));
+    out.sort();
+    outsideCallees.set(k, out);
   }
+
+  const prepassIds = new Set(listPrepassApprovedLogicalIds(reaDb, projectId));
+  const originOf = new Map<string, string>();
+  for (const l of logicals) originOf.set(l.id, l.origin);
 
   return {
     logicalKeyOf,
     ownIds: logicals.filter((l) => l.origin === "own").map((l) => l.id),
-    prepassIds: new Set(listPrepassApprovedLogicalIds(reaDb, projectId)),
+    cardedNonOwnIds: logicals
+      .filter((l) => l.origin !== "own" && !prepassIds.has(l.id))
+      .map((l) => l.id),
+    originOf,
+    prepassIds,
     waves,
     waveByLogicalId,
     outsideCallees,
+    directCallees,
     fanIn,
     sccPeersByLogicalId,
     sccKeySetByLogicalId,
@@ -334,14 +477,18 @@ export interface SeedCounts {
 }
 
 /**
- * Seed both stage cards for every `own` logical of a project (D6/D22):
+ * Seed both stage cards for every `own` logical of a project (D6/D22)
+ * plus every NON-own logical lacking a prepass symbol (PR1 #19 — those
+ * need review; recovered prepass logicals stay cardless per D22):
  * Tarjan metadata persisted on `logical_functions`; Stage 1 `ready` iff
- * every outside-SCC callee of the whole SCC is prepass-approved (D22) —
- * SCC peers never block each other, but the unit waits together (D9);
- * Stage 2 always `blocked` (D9); `report_depth`
- * `deep` for SCC members or fan-in ≥ `config.reportDepthFanInThreshold`
- * (D2), else `full`. Idempotent: existing cards are left untouched and
- * re-seeding returns the same counts via the existing-card scan.
+ * every outside-SCC callee of the whole SCC is satisfied by the SAME
+ * predicate {@link recomputeUnblockedCards} uses (PR1 #21: prepass OR
+ * same-stage approved card) — SCC peers never block each other, but the
+ * unit waits together (D9); Stage 2 always `blocked` (D9);
+ * `report_depth` `deep` for SCC members or fan-in ≥
+ * `config.reportDepthFanInThreshold` (D2), else `full`. Idempotent:
+ * existing cards are left untouched and re-seeding returns the same
+ * counts via the existing-card scan.
  *
  * This is the M4 implementation behind the importer's `seedCards` seam
  * (`src/rea/importer.ts` delegates here; call sites unchanged).
@@ -359,15 +506,30 @@ export function seedInitialCards(reaDb: ReaDb, projectId: string, config: ReaCon
       updateLogicalWaveMetadata(reaDb, id, w.sccId, w.wave, w.isCycle ? 1 : 0);
     }
 
-    const existing = new Set(listCardsByProject(reaDb, projectId).map((c) => c.id));
+    const existingCards = listCardsByProject(reaDb, projectId);
+    const existing = new Set(existingCards.map((c) => c.id));
     const keyOfId = (id: string): string => g.logicalKeyOf.get(id) as string;
     const idOfKey = new Map<string, string>();
     for (const [id, key] of g.logicalKeyOf) idOfKey.set(key, id);
+    // PR1 #21: the seed predicate mirrors recomputeUnblockedCards —
+    // prepass-approved OR an approved same-stage card counts. (The old
+    // seed credited prepass only, so a NEW caller C importing a call to
+    // an already-approved B stayed blocked forever.)
+    const existingByLogicalStage = new Map<string, SchedulerCardRow>();
+    for (const c of existingCards) {
+      existingByLogicalStage.set(`${c.logical_function_id}:${c.stage}`, c);
+    }
+    const seedApprovedFor = (logicalId: string, stage: number): boolean => {
+      if (g.prepassIds.has(logicalId)) return true;
+      const card = existingByLogicalStage.get(`${logicalId}:${stage}`);
+      return card !== undefined && card.status === "approved";
+    };
 
+    const cardedIds = [...g.ownIds, ...g.cardedNonOwnIds].sort();
     let stage1Ready = 0;
     let stage1Blocked = 0;
     let stage2Blocked = 0;
-    for (const id of g.ownIds) {
+    for (const id of cardedIds) {
       const key = keyOfId(id);
       // SCC unit-unlock (D9) applies at seed too: a peer whose own callees
       // are all inside the SCC still waits for the SCC's outside callees.
@@ -378,7 +540,7 @@ export function seedInitialCards(reaDb: ReaDb, projectId: string, config: ReaCon
       }
       const blocked = [...needed].some((calleeKey) => {
         const calleeId = idOfKey.get(calleeKey);
-        return calleeId === undefined || !g.prepassIds.has(calleeId);
+        return calleeId === undefined || !seedApprovedFor(calleeId, 1);
       });
       const wave = g.waveByLogicalId.get(id);
       const depth =
@@ -408,7 +570,7 @@ export function seedInitialCards(reaDb: ReaDb, projectId: string, config: ReaCon
         updated_at: now,
       });
     }
-    return { logicals: g.ownIds.length, stage1Ready, stage1Blocked, stage2Blocked };
+    return { logicals: cardedIds.length, stage1Ready, stage1Blocked, stage2Blocked };
   });
 }
 
@@ -486,29 +648,184 @@ export function recomputeUnblockedCards(reaDb: ReaDb, projectId: string): number
 }
 
 // ---------------------------------------------------------------------------
+// Import reconcile (PR1 #20) + Stage-1 gate (PR1 #22) + snapshots (PR1 #18)
+// ---------------------------------------------------------------------------
+
+/**
+ * Demote `ready` cards whose outside-SCC callees are no longer all
+ * satisfied (PR1 #20): a LATER binary import can add an unapproved
+ * callee to a card seeded `ready` against an incomplete graph. Uses the
+ * documented `ready→blocked` edge — this function is its ONLY driver.
+ * Runs at the end of every import (importer seed path) inside the same
+ * transaction as seeding. In-flight (`in_progress`+) cards are never
+ * demoted — they finish their attempt and the unlock math re-evaluates
+ * on recompute. Returns the number demoted. Idempotent.
+ */
+export function demoteInconsistentReadyCards(reaDb: ReaDb, projectId: string): number {
+  return withTx(reaDb, () => {
+    const g = loadGraph(reaDb, projectId);
+    const cards = listCardsByProject(reaDb, projectId);
+    const now = new Date().toISOString();
+    const idOfKey = new Map<string, string>();
+    for (const [id, key] of g.logicalKeyOf) idOfKey.set(key, id);
+    const cardByLogicalStage = new Map<string, SchedulerCardRow>();
+    for (const c of cards) cardByLogicalStage.set(`${c.logical_function_id}:${c.stage}`, c);
+    const approvedFor = (logicalId: string, stage: number): boolean => {
+      if (g.prepassIds.has(logicalId)) return true;
+      const card = cardByLogicalStage.get(`${logicalId}:${stage}`);
+      return card !== undefined && card.status === "approved";
+    };
+    let demoted = 0;
+    for (const card of cards) {
+      if (card.status !== "ready") continue;
+      const key = g.logicalKeyOf.get(card.logical_function_id);
+      if (key === undefined) continue;
+      const peers = g.sccPeersByLogicalId.get(card.logical_function_id) ?? [key];
+      const needed = new Set<string>();
+      for (const peerKey of peers) {
+        for (const calleeKey of g.outsideCallees.get(peerKey) ?? []) needed.add(calleeKey);
+      }
+      let satisfied = true;
+      for (const calleeKey of needed) {
+        const calleeId = idOfKey.get(calleeKey);
+        if (calleeId === undefined || !approvedFor(calleeId, card.stage)) {
+          satisfied = false;
+          break;
+        }
+      }
+      if (card.stage === 2 && satisfied) {
+        const s1 = cardByLogicalStage.get(`${card.logical_function_id}:1`);
+        if (s1 === undefined || s1.status !== "approved") satisfied = false;
+      }
+      if (!satisfied) {
+        updateCardStatus(reaDb, card.id, "blocked", now);
+        card.status = "blocked";
+        demoted++;
+      }
+    }
+    return demoted;
+  });
+}
+
+/**
+ * True when the card's Stage-1 sibling exists and is `approved`
+ * (PR1 #22). Exported for dispatch/route guards; `transitionCard`
+ * already enforces this for `→in_progress` claims.
+ */
+export function stage1Approved(reaDb: ReaDb, stage2Card: SchedulerCardRow): boolean {
+  const s1 = listCardsByProject(reaDb, stage2Card.project_id).find(
+    (c) => c.logical_function_id === stage2Card.logical_function_id && c.stage === 1,
+  );
+  return s1 !== undefined && s1.status === "approved";
+}
+
+/** One outside-SCC callee's approved name/signature at snapshot time. */
+export interface CalleeSignatureSnapshot {
+  logicalId: string;
+  canonicalKey: string;
+  name: string;
+  signature: string;
+}
+
+/**
+ * Snapshot every outside-SCC callee's approved name/signature for a card
+ * (PR1 #18): capture at `run→in_review` time (W2 dispatch hook — see
+ * NOTES PR1/W3) and compare at approval with
+ * {@link calleeSignaturesChangedSince}. Without the snapshot, a caller
+ * approved against a callee's OLD signature silently passes after the
+ * callee is renamed/re-signed (the stale cascade only fires on the
+ * rename path itself, and `in_review` skips it). Read-only.
+ */
+export function snapshotCalleeSignatures(reaDb: ReaDb, cardId: string): CalleeSignatureSnapshot[] {
+  const card = getCard(reaDb, cardId);
+  if (card === null) throw new Error(`Cannot snapshot unknown card: ${cardId}`);
+  return withTx(reaDb, () => {
+    const g = loadGraph(reaDb, card.project_id);
+    const key = g.logicalKeyOf.get(card.logical_function_id);
+    if (key === undefined) return [];
+    const peers = g.sccPeersByLogicalId.get(card.logical_function_id) ?? [key];
+    const needed = new Set<string>();
+    for (const peerKey of peers) {
+      for (const calleeKey of g.outsideCallees.get(peerKey) ?? []) needed.add(calleeKey);
+    }
+    const idOfKey = new Map<string, string>();
+    for (const [id, k] of g.logicalKeyOf) idOfKey.set(k, id);
+    const out: CalleeSignatureSnapshot[] = [];
+    for (const calleeKey of [...needed].sort()) {
+      const calleeId = idOfKey.get(calleeKey);
+      if (calleeId === undefined) continue;
+      const sym = getSymbolByLogical(reaDb, card.project_id, calleeId);
+      out.push({
+        logicalId: calleeId,
+        canonicalKey: calleeKey,
+        name: sym?.canonical_name ?? "",
+        signature: sym?.c_signature ?? "",
+      });
+    }
+    return out;
+  });
+}
+
+/**
+ * Approval-side check (PR1 #18): true when any snapshotted callee's
+ * CURRENT approved name/signature differs from the snapshot (or the
+ * callee lost its symbol). W1/routes contract: call before
+ * `in_review→approved`; on `true`, stale the caller instead of
+ * approving (D13 semantics). Read-only.
+ */
+export function calleeSignaturesChangedSince(
+  reaDb: ReaDb,
+  snapshot: readonly CalleeSignatureSnapshot[],
+): boolean {
+  return withTx(reaDb, () => {
+    for (const entry of snapshot) {
+      const sym = getSymbolByLogical(
+        reaDb,
+        currentProjectOfLogical(reaDb, entry.logicalId),
+        entry.logicalId,
+      );
+      const name = sym?.canonical_name ?? "";
+      const signature = sym?.c_signature ?? "";
+      if (name !== entry.name || signature !== entry.signature) return true;
+    }
+    return false;
+  });
+}
+
+/** Project owning a logical (schema: logicals carry project_id). */
+function currentProjectOfLogical(reaDb: ReaDb, logicalId: string): string {
+  const row = reaDb.db
+    .prepare("SELECT project_id FROM logical_functions WHERE id = ?")
+    .get(logicalId) as { project_id: string } | null;
+  if (row === null) throw new Error(`Unknown logical: ${logicalId}`);
+  return row.project_id;
+}
+
+// ---------------------------------------------------------------------------
 // Stale cascade (D13)
 // ---------------------------------------------------------------------------
 
 /**
  * Cascade a callee change to its approved callers (D13): every card
- * (either stage) whose logical calls `calleeLogicalId` through the
- * logical call graph and whose card is `approved` moves to `stale`
- * (only the legal `approved→stale` edge fires; others are untouched).
- * Returns the number of cards staled. Idempotent.
+ * (either stage) whose logical DIRECTLY calls `calleeLogicalId` and
+ * whose card is `approved` moves to `stale` (only the legal
+ * `approved→stale` edge fires; others are untouched). PR1 #26: direct
+ * reverse edges only — the old code also staled every SCC peer of the
+ * callee, invalidating cards that never called it. Returns the number
+ * of cards staled. Idempotent.
  */
 export function markCallersStale(reaDb: ReaDb, projectId: string, calleeLogicalId: string): number {
   return withTx(reaDb, () => {
     const g = loadGraph(reaDb, projectId);
     const calleeKey = g.logicalKeyOf.get(calleeLogicalId);
     if (calleeKey === undefined) return 0;
+    // Direct reverse edges only (PR1 #26): every key that directly
+    // calls the callee — including intra-SCC peers that call it, and
+    // never SCC peers that don't.
     const callerKeys = new Set<string>();
-    for (const [callerKey, callees] of g.outsideCallees) {
+    for (const [callerKey, callees] of g.directCallees) {
       if (callees.includes(calleeKey)) callerKeys.add(callerKey);
     }
-    // Include intra-SCC callers: an SCC peer calling the callee also
-    // goes stale (peer stubs change under it).
-    const peerKeys = g.sccPeersByLogicalId.get(calleeLogicalId) ?? [];
-    for (const pk of peerKeys) callerKeys.add(pk);
     const now = new Date().toISOString();
     let staled = 0;
     for (const card of listCardsByProject(reaDb, projectId)) {

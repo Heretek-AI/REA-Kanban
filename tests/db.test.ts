@@ -481,6 +481,67 @@ describe("immediateTransaction rollback", () => {
   });
 });
 
+describe("PR1 W3 — openDatabase + failure_class CHECK + attempt round-trip (#27/#28)", () => {
+  test("openDatabase creates a missing parent directory tree", () => {
+    const nested = join(dbDir, "deep", "deeper", "board.db");
+    const fresh = openDatabase(nested);
+    try {
+      insertProject(fresh, {
+        id: "p-nested",
+        name: "nested",
+        target_repo_path: "/tmp/nested",
+        target_language: "go",
+        created_at: TS,
+      });
+      expect(getProject(fresh, "p-nested")?.name).toBe("nested");
+    } finally {
+      fresh.close();
+    }
+    // :memory: still opens (no directory creation).
+    const mem = openDatabase(":memory:");
+    mem.close();
+  });
+
+  test("failure_class CHECK rejects 'transport' (NULL column still accepted)", () => {
+    seedTwoBinaries();
+    insertLogicalFunction(reaDb, {
+      id: "lf-fc",
+      project_id: "p1",
+      canonical_key: "main.FC",
+      display_name: "main.FC",
+    });
+    insertCard(reaDb, {
+      id: "c-fc",
+      project_id: "p1",
+      logical_function_id: "lf-fc",
+      stage: 1,
+      status: "in_progress",
+      updated_at: TS,
+    });
+    expect(() =>
+      insertAttempt(reaDb, {
+        id: "a-bad",
+        card_id: "c-fc",
+        attempt_no: 1,
+        agent: "stub",
+        started_at: TS,
+        failure_class: "transport",
+      }),
+    ).toThrow(/CHECK constraint failed/);
+    insertAttempt(reaDb, {
+      id: "a-null",
+      card_id: "c-fc",
+      attempt_no: 2,
+      agent: "stub",
+      started_at: TS,
+    });
+    const row = reaDb.db
+      .query("SELECT failure_class FROM task_attempts WHERE id = 'a-null'")
+      .get() as { failure_class: string | null };
+    expect(row.failure_class).toBeNull();
+  });
+});
+
 describe("proposals / attempts / comments / obligations round-trip", () => {
   test("pending proposals, infra failure_class attempt, unconsumed comment, obligation upsert", () => {
     seedTwoBinaries();

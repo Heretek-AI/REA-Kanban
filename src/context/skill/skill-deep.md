@@ -46,16 +46,23 @@ not sign off a pass you did not actually perform.
 
 ## Pass 3 — Types & calling convention (EncidXVII playbook shape)
 
-- Recover the full type picture in `types`: parameters, returns, and
+- Recover the full type picture in `types_json`: parameters, returns, and
   every struct/interface field the body touches, with widths and
   offsets where the evidence shows them.
 - Check argument registers/stack slots at every call site in the
   disassembly against your signature — width mismatches are the #1
-  signature error and the registry checks them mechanically.
-- Cross-check callees against the approved callee table in this bundle:
-  a call whose recorded callee type contradicts your usage is a
-  signature-obligation failure and blocks approval. Resolve the
-  contradiction from evidence; never silently accept it.
+  signature error. The registry does NOT mechanically check widths
+  today (it compares your signature tokens against your own prior
+  signature tokens — see Pass 3 callee-cross-check note), so verify
+  widths from evidence yourself and report contradictions.
+- Cross-check callees against the approved callee table in this bundle
+  YOURSELF (evidence-first): the registry currently compares your
+  signature's parameter TYPES against your OWN previously recorded
+  signature tokens (normalized token equality; pointer stars /
+  whitespace ignored, parameter names ignored) — that check blocks
+  approval, but it does NOT mechanically verify callee types. A callee
+  whose recorded type contradicts your usage must be REPORTED in your
+  summary/notes and resolved from evidence; never silently accept it.
 
 ## Pass 4 — Confidence & unknowns ledger (REA §Plan broader investigations, adapted)
 
@@ -73,6 +80,14 @@ not sign off a pass you did not actually perform.
 
 ## Report contract (deep form)
 
-Emit the JSON report described under "Output contract" below. At `deep`
-depth, `algorithm_notes` and `types` are REQUIRED and non-trivial:
-empty or placeholder values fail the report contract.
+Submit the report by calling the board MCP tool `rea_propose_symbol`
+(reachable via the `mcp-serve` registration in this worktree) with the
+JSON report fields: cardId, kind="function", proposedName, cSignature,
+summary, algorithmNotes, typesJson (a stringified
+`{params, returns, structs}` object), and evidence (object with
+`anchors`). After the call, ALSO emit the same JSON report as your
+final text block (a ```json fenced block): if the MCP call did not
+land (no pending proposal on the card), dispatch parses that final
+JSON and submits it through the registry as a fallback. At `deep`
+depth, `algorithm_notes` and `types_json` are REQUIRED and
+non-trivial: empty or placeholder values fail the report contract.

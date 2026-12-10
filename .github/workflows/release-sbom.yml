@@ -20,12 +20,14 @@ on:
 # .github/workflows/release-sbom.yml): contents:write attaches the SBOM to the
 # release, id-token:write mints OIDC identity, attestations:write stores it.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read # PR1 W4 (#59): least-privilege top level; write scopes live on the job below (verified against the pinned reusable's permission needs).
 
 jobs:
   release-sbom:
     uses: Heretek-AI/.github/.github/workflows/release-sbom.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     with:
       upload-release-assets: true

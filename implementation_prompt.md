@@ -494,7 +494,7 @@ CREATE TABLE IF NOT EXISTS task_attempts (
   attempt_no INTEGER NOT NULL, agent TEXT NOT NULL,
   started_at TEXT NOT NULL, finished_at TEXT,
   exit_code INTEGER, gate_json TEXT, log_path TEXT,
-  failure_class TEXT CHECK (failure_class IN ('infra','code',NULL)),
+  failure_class TEXT CHECK (failure_class IN ('infra','code')),
   UNIQUE (card_id, attempt_no)
 ) STRICT;
 
@@ -533,7 +533,11 @@ CREATE INDEX IF NOT EXISTS idx_members_logical ON logical_members(project_id, lo
 
 Legal card transitions (enforce in `state-machine.ts`, throw
 `Error("Illegal card transition: <from> -> <to>")` otherwise):
-`blocked→ready`, `ready→in_progress`, `in_progress→gate_failed` (code failure —
+`blocked→ready`, `ready→blocked` (import-reconcile demotion ONLY: a later
+binary import adds an unapproved outside-SCC callee to a card seeded `ready`
+against an incomplete graph; `demoteInconsistentReadyCards` in
+`state-machine.ts` — added PR1/W3, the single `ready→blocked` driver),
+`ready→in_progress`, `in_progress→gate_failed` (code failure —
 never auto-retried, D10), `in_progress→ready` (infra failure with retries left —
 auto-requeue with feedback appended), `in_progress→parked` (infra retries
 exhausted), `gate_failed→in_progress` (human manual Run only),

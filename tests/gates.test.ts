@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { loadConfig } from "../src/config";
 import { classifyFailure, FAILURE_CLASS_TABLE, runQualityGate } from "../src/gates/runner";
 
@@ -49,6 +49,9 @@ async function makeRepo(name = "repo"): Promise<string> {
   await run(["git", "init", "--quiet", repo]);
   await run(["git", "-C", repo, "config", "user.email", "m6@test.local"]);
   await run(["git", "-C", repo, "config", "user.name", "M6 Test"]);
+  // Fixtures must not inherit a host-global commit.gpgsign=true (CI agents
+  // without a signing key would fail every commit opaquely).
+  await run(["git", "-C", repo, "config", "commit.gpgsign", "false"]);
   writeFileSync(join(repo, "hello.txt"), "hello\n", "utf8");
   await run(["git", "-C", repo, "add", "hello.txt"]);
   await run(["git", "-C", repo, "commit", "--quiet", "-m", "initial"]);
@@ -159,5 +162,32 @@ describe("runQualityGate", () => {
     const r2 = await runQualityGate(repo, absent);
     expect(r2.passed).toBe(false);
     expect(r2.failureClass).toBe("infra");
+  }, 60_000);
+
+  test("relative worktreePath is resolved absolute at entry (cwd/-C/env consistent)", async () => {
+    const repo = await makeRepo("repo-rel");
+    const config = loadConfig(repo);
+    // A path relative to the process cwd (not `/`-rooted): only a
+    // resolve() at the runner entry makes cwd/-C/CLAUDE_PROJECT_DIR
+    // point at the same directory.
+    const rel = relative(process.cwd(), repo);
+    const result = await runQualityGate(rel, config);
+    expect(result.passed).toBe(true);
+    const ctx = result.checks.find((c) => c.name === "no-staged-rea-context");
+    expect(ctx?.ok).toBe(true);
+  }, 60_000);
+
+  test("staged .rea-context/ with non-ASCII name (café) is caught via -z records", async () => {
+    const repo = await makeRepo("repo-cafe");
+    mkdirSync(join(repo, ".rea-context"), { recursive: true });
+    writeFileSync(join(repo, ".rea-context", "café.txt"), "x\n", "utf8");
+    await run(["git", "-C", repo, "add", ".rea-context/café.txt"]);
+    const config = loadConfig(repo);
+    const result = await runQualityGate(repo, config);
+    expect(result.passed).toBe(false);
+    const ctx = result.checks.find((c) => c.name === "no-staged-rea-context");
+    expect(ctx?.ok).toBe(false);
+    expect(ctx?.failureClass).toBe("code");
+    expect(ctx?.stderr).toContain("café");
   }, 60_000);
 });

@@ -667,18 +667,207 @@ describe("M9 approve flow (StubRunner-seeded)", () => {
     expect(detail.comments[0]?.body).toBe("please fix typo");
     expect(detail.comments[0]?.consumedAt).toBeNull();
 
-    // Consume via the real assembler (M5): the next bundle inlines
-    // the comment and stamps consumed_at exactly once (D21).
+    // PR1 W2 deferred consumption: assembling folds the comment into
+    // the bundle but must NOT stamp consumed_at until dispatch
+    // confirms the agent started (handoff safety). The handle's
+    // consumeComments() is that confirmation point (D21/PR1#2).
     const { assembleBundle } = await import("../src/context/assembler");
     const worktreePath = join(tmp, "data", "worktrees", "lf-leaf:s1");
     await createWorktree(targetRepo, worktreePath, "rea/fn-leafSymbol-s1", "HEAD");
     const bundle = assembleBundle(reaDb, "lf-leaf:s1", worktreePath, config);
     expect(bundle.bundleSha256.length).toBeGreaterThan(0);
 
+    const midRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1`);
+    const mid = (await midRes.json()) as {
+      comments: Array<{ id: string; consumedAt: string | null }>;
+    };
+    expect(mid.comments[0]?.consumedAt).toBeNull();
+
+    bundle.consumeComments?.();
+
     const afterRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1`);
     const after = (await afterRes.json()) as {
       comments: Array<{ id: string; consumedAt: string | null }>;
     };
     expect(after.comments[0]?.consumedAt).not.toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR1 fix W4 (appended; M8/M9 suites above untouched)
+// ---------------------------------------------------------------------------
+
+describe("PR1 W4 server remediation", () => {
+  test("#14 approve on non-in_review card → 409 before any promotion", async () => {
+    // lf-main:s1 is `ready` with a pending proposal — approving over
+    // HTTP must 409 and must NOT promote (registry direct-call
+    // behavior is W1's lane and unchanged).
+    const p = proposeSymbol(
+      reaDb,
+      {
+        cardId: "lf-main:s1",
+        kind: "function",
+        proposedName: "mainSymbol",
+        cSignature: "int mainFn(void)",
+        summary: "w4 fixture",
+        evidence: {
+          anchors: [{ binary_sha256: LINUX_SHA, address: "0x401100", disasm_offset: 0 }],
+        },
+      },
+      { now: TS, id: "prop:w4:main" },
+    );
+    expect(p.ok).toBe(true);
+    const res = await fetch(`${baseUrl}/api/cards/lf-main:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(409);
+    const row = reaDb.db
+      .prepare("SELECT status FROM symbol_proposals WHERE id = 'prop:w4:main'")
+      .get() as { status: string } | null;
+    expect(row?.status).toBe("pending");
+  });
+
+  test("#22 run on blocked card → 409 illegal_start (no 202 lie)", async () => {
+    const res = await fetch(`${baseUrl}/api/cards/lf-cycle-a:s1/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent: "stub" }),
+    });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { started: boolean; outcome: string };
+    expect(body.started).toBe(false);
+    expect(body.outcome).toBe("illegal_start");
+  });
+
+  test("#19 malformed JSON on run/approve → 400 before mutation", async () => {
+    const runRes = await fetch(`${baseUrl}/api/cards/lf-main:s1/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    expect(runRes.status).toBe(400);
+    const approveRes = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    expect(approveRes.status).toBe(400);
+  });
+
+  test("#18 malformed percent-escape id → JSON 400 (not HTML 500)", async () => {
+    const res = await fetch(`${baseUrl}/api/cards/%E0%A4%A`);
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("malformed");
+  });
+
+  test("#12/#13 import failure rolls back project row; same-id retry succeeds", async () => {
+    const binPath = join(tmp, "fake-bin");
+    writeFileSync(binPath, "not a real binary", "utf8");
+    let calls = 0;
+    const failingRunner = async (): Promise<never> => {
+      calls++;
+      throw new Error("importer exploded (fixture)");
+    };
+    const srv = createServer(reaDb, config, {
+      port: 0,
+      host: "127.0.0.1",
+      staticRoot: join(tmp, "dist"),
+      importRunner: failingRunner,
+    });
+    try {
+      const first = await fetch(`${srv.url}/api/projects/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          projectId: "proj:w4-import",
+          name: "W4 Import",
+          binaries: [{ binaryPath: binPath, platform: "linux-amd64" }],
+        }),
+      });
+      expect(first.status).toBe(500);
+      // Row rolled back: a same-id retry must not 409 forever.
+      const row = reaDb.db.prepare("SELECT id FROM projects WHERE id = 'proj:w4-import'").get() as {
+        id: string;
+      } | null;
+      expect(row).toBeNull();
+      expect(calls).toBe(1);
+      // Target repo was git-initialized BEFORE registration (#12).
+      const targetRepo = join(tmp, "data", "targets", "proj:w4-import");
+      expect(existsSync(join(targetRepo, ".git"))).toBe(true);
+    } finally {
+      srv.stop();
+    }
+  });
+
+  test("#10/#15 dirty worktree approval → 409, worktree preserved", async () => {
+    const targetRepo = await initTargetGit();
+    const proposal = proposeLeaf();
+    expect(proposal.ok).toBe(true);
+    const worktreePath = join(tmp, "data", "worktrees", "lf-leaf:s1");
+    const branchName = "rea/fn-leafSymbol-s1";
+    await createWorktree(targetRepo, worktreePath, branchName, "HEAD");
+    reaDb.db
+      .prepare("UPDATE cards SET worktree_path = ?, branch_name = ? WHERE id = ?")
+      .run(worktreePath, branchName, "lf-leaf:s1");
+    // Uncommitted edit — approval must refuse and keep the file.
+    writeFileSync(join(worktreePath, "uncommitted.txt"), "do not lose me\n", "utf8");
+    const res = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("uncommitted");
+    expect(existsSync(join(worktreePath, "uncommitted.txt"))).toBe(true);
+    const card = reaDb.db.prepare("SELECT status FROM cards WHERE id = 'lf-leaf:s1'").get() as {
+      status: string;
+    };
+    expect(card.status).toBe("in_review");
+  });
+
+  test("#23 non-loopback bind without token refuses to start", () => {
+    expect(() =>
+      createServer(reaDb, config, { port: 0, host: "0.0.0.0", staticRoot: join(tmp, "dist") }),
+    ).toThrow(/non-loopback/);
+  });
+
+  test("#27 approval unlocking a dependent broadcasts board_invalidate", async () => {
+    await initTargetGit();
+    const proposal = proposeLeaf();
+    expect(proposal.ok).toBe(true);
+    const wsUrl = baseUrl.replace("http://", "ws://");
+    const ws = new WebSocket(`${wsUrl}/ws/board/p1`);
+    const messages: Array<Record<string, unknown>> = [];
+    ws.onmessage = (msg: MessageEvent<string>) => {
+      try {
+        messages.push(JSON.parse(msg.data) as Record<string, unknown>);
+      } catch {
+        // ignore
+      }
+    };
+    await new Promise<void>((resolveP, rejectP) => {
+      ws.onopen = () => resolveP();
+      ws.onerror = () => rejectP(new Error("ws connect failed"));
+    });
+    const res = await fetch(`${baseUrl}/api/cards/lf-leaf:s1/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(200);
+    const deadline = Date.now() + 3000;
+    let invalidate: Record<string, unknown> | undefined;
+    while (Date.now() < deadline) {
+      invalidate = messages.find((m) => m.type === "board_invalidate");
+      if (invalidate !== undefined) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    ws.close();
+    expect(invalidate?.type).toBe("board_invalidate");
+    expect(invalidate?.reason).toBe("approval_unlock");
   });
 });

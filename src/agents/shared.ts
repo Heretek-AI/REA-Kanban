@@ -8,9 +8,16 @@ import type { AgentEvent, AgentUsage, RawLine, RunOpts } from "./types";
  * - argv-array spawn (`Bun.spawn`, never a shell string — spec §2);
  * - line-buffered stdout reading (chunks may split mid-line);
  * - timeout → SIGTERM then SIGKILL of the **process group**
- *   (`detached` is not a Bun option, so group kill is delivered via
- *   `kill -TERM -<pgid>` argv when available, falling back to
- *   `proc.kill()`); abort() does the same;
+ *   (`detached` is not a Bun option — verified against the installed
+ *   bun-types — so the child is spawned under `setsid -w` when
+ *   available, making `proc.pid` the process-group leader and
+ *   `kill -TERM -<pgid>` reliable for the whole tree; without setsid
+ *   we fall back to `proc.kill()` on the direct child only, which
+ *   cannot reach grandchildren); abort() does the same with its own
+ *   grace escalation, independent of the reader loop;
+ * - the timeout timer lives until the process has exited AND both
+ *   output drains have settled (bounded), so a stdout EOF while the
+ *   process is still alive never loses the deadline;
  * - terminal `error` events for spawn failure / timeout / abort /
  *   non-zero exit without a `done` (all `'infra'` per D23);
  * - stderr tail captured into the error message (bounded).
@@ -196,31 +203,57 @@ export function normalizeClaudeLine(line: RawLine): AgentEvent[] {
 }
 
 /**
- * Kill a spawned child tree: `kill` argv against the negative pgid
- * first (the child is a process-group leader only when spawned
- * detached — Bun has no `detached` option, so we try the group kill
- * and always fall back to `Bun`'s own `proc.kill()`; argv-only, no
- * shell).
+ * argv prefix that puts the child in its own session/process group,
+ * resolved once: `setsid -w` (wait + same exit status; the wrapper
+ * execs the program, so the spawned pid IS the group leader).
+ * Bun has no `detached` spawn option (verified against the installed
+ * bun-types), so this is the only way group kills are reliable.
+ * Without setsid the direct child is still killed via `proc.kill()`,
+ * but grandchildren holding the pipes cannot be reached.
  */
+export const SETSID_PREFIX: string[] = ((): string[] => {
+  if (typeof Bun.which !== "function") return [];
+  const found = Bun.which("setsid");
+  // Absolute path: bare `setsid` can ENOENT under Bun.spawn when the
+  // supervisor's PATH differs from the shell's (linuxbrew shims).
+  return found !== null ? [found, "-w"] : [];
+})();
+
+/**
+ * Kill a spawned child tree: `kill` argv against the negative pgid
+ * first (reliable only when the child was spawned under
+ * {@link SETSID_PREFIX}, so `proc.pid` is the group leader), then
+ * always `Bun`'s own `proc.kill(signal)` on the direct child as the
+ * unconditional fallback. Argv-only, no shell.
+ */
+export async function killProcessTree(
+  proc: { kill(signal?: number | string): void; pid: number },
+  signal: "SIGTERM" | "SIGKILL" = "SIGTERM",
+): Promise<void> {
+  if (SETSID_PREFIX.length > 0) {
+    try {
+      const killer = Bun.spawn(["kill", `-${signal}`, `-${proc.pid}`], {
+        stdout: "ignore",
+        stderr: "ignore",
+        stdin: "ignore",
+      });
+      await killer.exited;
+    } catch {
+      // No such process group (already dead) — `proc.kill()` below covers it.
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    // already exited
+  }
+}
+
 async function killTree(proc: {
   kill(signal?: number | string): void;
   pid: number;
 }): Promise<void> {
-  try {
-    const killer = Bun.spawn(["kill", "-TERM", `-${proc.pid}`], {
-      stdout: "ignore",
-      stderr: "ignore",
-      stdin: "ignore",
-    });
-    await killer.exited;
-  } catch {
-    // No such process group (not detached) — `proc.kill()` below covers it.
-  }
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    // already exited
-  }
+  await killProcessTree(proc, "SIGTERM");
 }
 
 /**
@@ -264,8 +297,11 @@ export async function* runLiveProcess(
     stdout: unknown;
     stderr: unknown;
   };
+  // Transcript buffer reset BEFORE spawn: a failed spawn must never
+  // attribute the previous run's raw lines to the new bundle.
+  ctl.rawLines.length = 0;
   try {
-    proc = Bun.spawn(argv, {
+    proc = Bun.spawn([...SETSID_PREFIX, ...argv], {
       cwd: opts.cwd,
       ...(opts.env !== undefined ? { env: { ...process.env, ...opts.env } } : {}),
       stdout: "pipe",
@@ -283,7 +319,6 @@ export async function* runLiveProcess(
   ctl.proc = proc as unknown as ProcCtl["proc"];
   ctl.aborted = false;
   ctl.timedOut = false;
-  ctl.rawLines.length = 0;
 
   const stderrChunks: string[] = [];
   const stderrDrain = (async (): Promise<void> => {
@@ -295,18 +330,26 @@ export async function* runLiveProcess(
     }
   })();
 
+  // The deadline timer stays armed until the process exits AND both
+  // drains settle (see the cleanup below): a stdout EOF while the
+  // process is still alive (e.g. a grandchild inherits the pipe, or
+  // the CLI closes stdout but keeps running) must not lose the
+  // deadline. Escalation is TERM (tree) → KILL (tree) after a grace
+  // period, independent of the reader loop.
+  const killerRef = {
+    kill(s?: number | string): void {
+      (proc as unknown as { kill(signal?: number | string): void }).kill(s);
+    },
+    pid: proc.pid,
+  };
+  let killEscalation: ReturnType<typeof setTimeout> | null = null;
   const timer = setTimeout(() => {
     ctl.timedOut = true;
-    void killTree(
-      proc as unknown as ProcCtl["proc"] as { kill(s?: number | string): void; pid: number },
-    );
-    setTimeout(() => {
-      try {
-        (proc as unknown as { kill(s?: number | string): void }).kill("SIGKILL");
-      } catch {
-        // already exited
-      }
-    }, 2_000);
+    void killTree(killerRef).then(() => {
+      killEscalation = setTimeout(() => {
+        void killProcessTree(killerRef, "SIGKILL");
+      }, 2_000);
+    });
   }, timeoutMs);
 
   const decoder = new TextDecoder();
@@ -366,10 +409,24 @@ export async function* runLiveProcess(
       sawTerminal = true;
     }
   } finally {
-    clearTimeout(timer);
+    // NOTE: the deadline timer is deliberately NOT cleared here — the
+    // read loop ending (stdout EOF / abort / timeout break) does not
+    // mean the process is gone. It is cleared after the exit + drain
+    // settle below.
   }
 
-  await stderrDrain;
+  // Bounded settle: wait for exit + the stderr drain, but never hang
+  // forever on a grandchild holding the stderr pipe open (the KILL
+  // escalation above targets the tree; the timer still fires during
+  // this wait because it was not cleared in the finally).
+  const exitedP = proc.exited.then(() => undefined);
+  const settled = await Promise.race([
+    Promise.all([exitedP, stderrDrain]).then(() => "settled" as const),
+    new Promise<"bounded">((resolve) => setTimeout(() => resolve("bounded"), 10_000)),
+  ]);
+  clearTimeout(timer);
+  if (killEscalation !== null) clearTimeout(killEscalation);
+  void settled;
   const exitCode = await proc.exited;
   if (ctl.aborted) {
     if (!sawTerminal) {
@@ -412,11 +469,23 @@ export async function* runLiveProcess(
   ctl.proc = null;
 }
 
-/** Stop the in-flight process (if any) through the shared ctl. */
+/** Grace between abort's SIGTERM and the SIGKILL escalation (ms). */
+const ABORT_GRACE_MS = 2_000;
+
+/**
+ * Stop the in-flight process (if any) through the shared ctl. Sets
+ * the aborted flag and starts an independent grace escalation
+ * (TERM tree → KILL tree) that does not depend on the reader loop
+ * ever noticing the flag — a reader blocked on a silent pipe still
+ * gets its process KILLed.
+ */
 export async function abortCtl(ctl: ProcCtl): Promise<void> {
   ctl.aborted = true;
   const proc = ctl.proc;
   if (proc !== null) {
     await killTree(proc);
+    setTimeout(() => {
+      void killProcessTree(proc, "SIGKILL");
+    }, ABORT_GRACE_MS).unref?.();
   }
 }

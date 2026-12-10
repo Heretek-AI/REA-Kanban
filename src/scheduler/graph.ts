@@ -155,34 +155,51 @@ export function computeBottomUpWaves(
 
   // Memoized wave computation, iterative (same recurrence as the
   // recursive form: 0 with no callee SCCs, else 1 + max callee wave).
+  // PR1 #16: each frame carries a NEIGHBOR CURSOR — the previous form
+  // rescanned settled callees from the head on every revisit (O(n²) on
+  // wide condensation DAGs). The cursor advances monotonically per
+  // frame; wave outputs are identical.
   const sccWave = new Map<number, number>();
+  interface WaveFrame {
+    scc: number;
+    callees: number[];
+    next: number;
+    max: number;
+  }
   function getWave(root: number): number {
-    const todo: number[] = [root];
-    while (todo.length > 0) {
-      const s = todo[todo.length - 1];
-      if (s === undefined) break;
-      if (sccWave.has(s)) {
-        todo.pop();
+    if (sccWave.has(root)) return sccWave.get(root) ?? 0;
+    const frames: WaveFrame[] = [
+      { scc: root, callees: [...(sccCallees.get(root) ?? [])], next: 0, max: 0 },
+    ];
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1];
+      if (frame === undefined) break;
+      if (sccWave.has(frame.scc)) {
+        frames.pop();
         continue;
       }
-      const callees = sccCallees.get(s) ?? new Set<number>();
-      let pending: number | undefined;
-      for (const c of callees) {
-        if (!sccWave.has(c)) {
-          pending = c;
-          break;
+      if (frame.next < frame.callees.length) {
+        const c = frame.callees[frame.next] ?? frame.scc;
+        frame.next++;
+        const cw = sccWave.get(c);
+        if (cw === undefined) {
+          frames.push({
+            scc: c,
+            callees: [...(sccCallees.get(c) ?? [])],
+            next: 0,
+            max: 0,
+          });
+        } else {
+          frame.max = Math.max(frame.max, cw + 1);
         }
-      }
-      if (pending !== undefined) {
-        todo.push(pending);
         continue;
       }
-      let w = 0;
-      for (const c of callees) {
-        w = Math.max(w, (sccWave.get(c) ?? 0) + 1);
+      sccWave.set(frame.scc, frame.callees.length === 0 ? 0 : frame.max);
+      frames.pop();
+      const parent = frames[frames.length - 1];
+      if (parent !== undefined) {
+        parent.max = Math.max(parent.max, (sccWave.get(frame.scc) ?? 0) + 1);
       }
-      sccWave.set(s, callees.size === 0 ? 0 : w);
-      todo.pop();
     }
     return sccWave.get(root) ?? 0;
   }

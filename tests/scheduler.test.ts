@@ -18,12 +18,17 @@ import {
 } from "../src/db/queries";
 import { computeBottomUpWaves } from "../src/scheduler/graph";
 import {
+  calleeSignaturesChangedSince,
   canStart,
+  claimCard,
   countInProgress,
+  demoteInconsistentReadyCards,
   LEGAL_TRANSITIONS,
   markCallersStale,
   recomputeUnblockedCards,
   seedInitialCards,
+  snapshotCalleeSignatures,
+  stage1Approved,
   transitionCard,
 } from "../src/scheduler/state-machine";
 
@@ -530,9 +535,10 @@ describe("transitionCard legality (§6.2)", () => {
     expect(row.infra_retry_count).toBe(0);
   });
 
-  test("LEGAL_TRANSITIONS covers the full §6.2 map", () => {
+  test("LEGAL_TRANSITIONS covers the full §6.2 map (+ PR1 #20 ready→blocked)", () => {
     expect([...LEGAL_TRANSITIONS.blocked]).toEqual(["ready"]);
-    expect([...LEGAL_TRANSITIONS.ready]).toEqual(["in_progress"]);
+    // PR1 #20: the single documented addition — import-reconcile demotion.
+    expect([...LEGAL_TRANSITIONS.ready].sort()).toEqual(["blocked", "in_progress"]);
     expect([...LEGAL_TRANSITIONS.in_progress].sort()).toEqual([
       "gate_failed",
       "in_review",
@@ -567,6 +573,233 @@ describe("transitionCard legality (§6.2)", () => {
 // ---------------------------------------------------------------------------
 // Config default (deviation check: threshold field exists with default 5)
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// PR1 fix W3 regressions (scheduler cluster)
+// ---------------------------------------------------------------------------
+
+describe("PR1 W3 — seed credits approved cards (#21)", () => {
+  test("new caller C importing a call to approved B seeds ready (not prepass-only)", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-b", key: "main.B", addr: "0x401000" });
+    seedInitialCards(reaDb, "p1", config);
+    // Approve B Stage 1.
+    transitionCard(reaDb, "lf-b:s1", "in_progress");
+    transitionCard(reaDb, "lf-b:s1", "in_review");
+    transitionCard(reaDb, "lf-b:s1", "approved");
+    // New caller C arrives calling approved B.
+    addFn(reaDb, { id: "lf-c", key: "main.C", addr: "0x401100" });
+    edge("0x401100", "0x401000");
+    seedInitialCards(reaDb, "p1", config);
+    expect(statusOf("lf-c", 1)).toBe("ready");
+  });
+});
+
+describe("PR1 W3 — unresolved non-own callees get cards (#19)", () => {
+  test("vendor callee without prepass symbol is carded; recovered vendor stays cardless", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-own", key: "main.Own", addr: "0x401000" });
+    addFn(reaDb, {
+      id: "lf-vendor-lost",
+      key: "example.com/dep.Lost",
+      addr: "0x402000",
+      origin: "vendor",
+    });
+    addFn(reaDb, {
+      id: "lf-vendor-ok",
+      key: "example.com/dep.Ok",
+      addr: "0x403000",
+      origin: "vendor",
+      prepass: true,
+    });
+    edge("0x401000", "0x402000");
+    edge("0x401000", "0x403000");
+    const counts = seedInitialCards(reaDb, "p1", config);
+    expect(counts.logicals).toBe(2); // Own + Lost (Ok stays cardless, D22)
+    expect(getCard(reaDb, "lf-vendor-ok:s1")).toBeNull();
+    expect(statusOf("lf-vendor-lost", 1)).toBe("ready");
+    expect(statusOf("lf-own", 1)).toBe("blocked");
+    // No deadlock: approving Lost unlocks Own.
+    transitionCard(reaDb, "lf-vendor-lost:s1", "in_progress");
+    transitionCard(reaDb, "lf-vendor-lost:s1", "in_review");
+    transitionCard(reaDb, "lf-vendor-lost:s1", "approved");
+    expect(recomputeUnblockedCards(reaDb, "p1")).toBeGreaterThanOrEqual(2);
+    expect(statusOf("lf-own", 1)).toBe("ready");
+  });
+});
+
+describe("PR1 W3 — import reconcile demote (#20)", () => {
+  test("later import adding an unapproved callee demotes ready→blocked; demote is idempotent, in_progress untouched", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-a", key: "main.A", addr: "0x401000" });
+    seedInitialCards(reaDb, "p1", config);
+    expect(statusOf("lf-a", 1)).toBe("ready");
+    // Later binary adds A→B (B unapproved).
+    addFn(reaDb, { id: "lf-b", key: "main.B", addr: "0x402000" });
+    edge("0x401000", "0x402000");
+    seedInitialCards(reaDb, "p1", config);
+    expect(demoteInconsistentReadyCards(reaDb, "p1")).toBe(1);
+    expect(statusOf("lf-a", 1)).toBe("blocked");
+    expect(demoteInconsistentReadyCards(reaDb, "p1")).toBe(0);
+    // A card actually running is never demoted.
+    transitionCard(reaDb, "lf-b:s1", "in_progress");
+    transitionCard(reaDb, "lf-b:s1", "in_review");
+    transitionCard(reaDb, "lf-b:s1", "approved");
+    recomputeUnblockedCards(reaDb, "p1");
+    transitionCard(reaDb, "lf-a:s1", "in_progress");
+    addFn(reaDb, { id: "lf-c", key: "main.C", addr: "0x403000" });
+    edge("0x401000", "0x403000");
+    expect(demoteInconsistentReadyCards(reaDb, "p1")).toBe(0);
+    expect(statusOf("lf-a", 1)).toBe("in_progress");
+  });
+});
+
+describe("PR1 W3 — expectedFrom guard (#24)", () => {
+  test("reject with expectedFrom=in_review throws when card is blocked; correct from succeeds", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-x", key: "main.X", addr: "0x401000" });
+    addFn(reaDb, { id: "lf-y", key: "main.Y", addr: "0x401100" });
+    edge("0x401100", "0x401000");
+    seedInitialCards(reaDb, "p1", config); // Y blocked, X ready
+    expect(statusOf("lf-y", 1)).toBe("blocked");
+    expect(() =>
+      transitionCard(reaDb, "lf-y:s1", "ready", {
+        reviewerNote: "nope",
+        expectedFrom: "in_review",
+      }),
+    ).toThrow(/expected from in_review, card is blocked/);
+    expect(statusOf("lf-y", 1)).toBe("blocked");
+    transitionCard(reaDb, "lf-x:s1", "in_progress");
+    transitionCard(reaDb, "lf-x:s1", "in_review");
+    expect(() =>
+      transitionCard(reaDb, "lf-x:s1", "ready", {
+        reviewerNote: "fix it",
+        expectedFrom: "in_review",
+      }),
+    ).not.toThrow();
+    expect(statusOf("lf-x", 1)).toBe("ready");
+    expect(cardAt("lf-x", 1).reviewer_note).toBe("fix it");
+  });
+});
+
+describe("PR1 W3 — transactional claim (#23)", () => {
+  test("claimCard respects capacity inside the transaction; typed at_capacity outcome", () => {
+    seedProject(reaDb);
+    for (let i = 0; i < 3; i++) {
+      addFn(reaDb, { id: `lf-f${i}`, key: `main.F${i}`, addr: `0x40400${i}` });
+    }
+    seedInitialCards(reaDb, "p1", config);
+    const first = claimCard(reaDb, "lf-f0:s1", { maxConcurrency: 2 });
+    expect(first.claimed).toBe(true);
+    if (first.claimed) expect(first.card.status).toBe("in_progress");
+    const second = claimCard(reaDb, "lf-f1:s1", { maxConcurrency: 2 });
+    expect(second.claimed).toBe(true);
+    const third = claimCard(reaDb, "lf-f2:s1", { maxConcurrency: 2 });
+    expect(third).toEqual({
+      claimed: false,
+      reason: "at_capacity",
+      inProgress: 2,
+      maxConcurrency: 2,
+    });
+    expect(statusOf("lf-f2", 1)).toBe("ready");
+    expect(() => claimCard(reaDb, "lf-nope:s1", { maxConcurrency: 2 })).toThrow(/unknown card/);
+    expect(() => claimCard(reaDb, "lf-f2:s1", { maxConcurrency: 0 })).toThrow(/positive integer/);
+  });
+
+  test("claimCard claims stale cards through the ready edge in one transaction", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-x", key: "main.X", addr: "0x405000" });
+    seedInitialCards(reaDb, "p1", config);
+    transitionCard(reaDb, "lf-x:s1", "in_progress");
+    transitionCard(reaDb, "lf-x:s1", "in_review");
+    transitionCard(reaDb, "lf-x:s1", "approved");
+    transitionCard(reaDb, "lf-x:s1", "stale");
+    const claimed = claimCard(reaDb, "lf-x:s1", { maxConcurrency: 4 });
+    expect(claimed.claimed).toBe(true);
+    expect(statusOf("lf-x", 1)).toBe("in_progress");
+  });
+});
+
+describe("PR1 W3 — Stage-2 start guard (#22)", () => {
+  test("stage2 in_progress requires stage1 approved, via transitionCard AND claimCard; stage1Approved helper agrees", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-x", key: "main.X", addr: "0x406000" });
+    seedInitialCards(reaDb, "p1", config);
+    const s2 = cardAt("lf-x", 2);
+    expect(stage1Approved(reaDb, s2)).toBe(false);
+    // Force s2 ready (legal edge) — start must still refuse.
+    transitionCard(reaDb, "lf-x:s2", "ready");
+    expect(() => transitionCard(reaDb, "lf-x:s2", "in_progress")).toThrow(/stage 1 approved/);
+    expect(() => claimCard(reaDb, "lf-x:s2", { maxConcurrency: 4 })).toThrow(/stage 1 approved/);
+    transitionCard(reaDb, "lf-x:s1", "in_progress");
+    transitionCard(reaDb, "lf-x:s1", "in_review");
+    transitionCard(reaDb, "lf-x:s1", "approved");
+    expect(stage1Approved(reaDb, s2)).toBe(true);
+    const claimed = claimCard(reaDb, "lf-x:s2", { maxConcurrency: 4 });
+    expect(claimed.claimed).toBe(true);
+  });
+});
+
+describe("PR1 W3 — stale cascade is direct-edges only (#26)", () => {
+  test("SCC peer that does NOT call the callee stays approved; direct caller stales", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-leaf", key: "main.Leaf", addr: "0x407000" });
+    addFn(reaDb, { id: "lf-a", key: "main.A", addr: "0x407100" });
+    addFn(reaDb, { id: "lf-b", key: "main.B", addr: "0x407200" });
+    edge("0x407100", "0x407200"); // A→B
+    edge("0x407200", "0x407100"); // B→A (SCC {A,B})
+    edge("0x407100", "0x407000"); // A→Leaf (direct)
+    seedInitialCards(reaDb, "p1", config);
+    // Approve Leaf, then the SCC unit (unlock as unit needs Leaf approved).
+    for (const stage of ["s1"] as const) void stage;
+    transitionCard(reaDb, "lf-leaf:s1", "in_progress");
+    transitionCard(reaDb, "lf-leaf:s1", "in_review");
+    transitionCard(reaDb, "lf-leaf:s1", "approved");
+    recomputeUnblockedCards(reaDb, "p1");
+    for (const id of ["lf-a", "lf-b"]) {
+      transitionCard(reaDb, `${id}:s1`, "in_progress");
+      transitionCard(reaDb, `${id}:s1`, "in_review");
+      transitionCard(reaDb, `${id}:s1`, "approved");
+    }
+    const staled = markCallersStale(reaDb, "p1", "lf-leaf");
+    expect(staled).toBe(1);
+    expect(statusOf("lf-a", 1)).toBe("stale"); // calls Leaf directly
+    expect(statusOf("lf-b", 1)).toBe("approved"); // peer only — untouched
+  });
+});
+
+describe("PR1 W3 — callee signature snapshots (#18)", () => {
+  test("snapshot captures approved callee; rename/signature change flips changedSince", () => {
+    seedProject(reaDb);
+    addFn(reaDb, { id: "lf-leaf", key: "main.Leaf", addr: "0x408000", prepass: true });
+    addFn(reaDb, { id: "lf-caller", key: "main.Caller", addr: "0x408100" });
+    edge("0x408100", "0x408000");
+    seedInitialCards(reaDb, "p1", config);
+    const snapshot = snapshotCalleeSignatures(reaDb, "lf-caller:s1");
+    expect(snapshot).toEqual([
+      {
+        logicalId: "lf-leaf",
+        canonicalKey: "main.Leaf",
+        name: "main.Leaf",
+        signature: "func main.Leaf()",
+      },
+    ]);
+    expect(calleeSignaturesChangedSince(reaDb, snapshot)).toBe(false);
+    // Callee re-signed (registry upserts the symbol row in place).
+    insertSymbol(reaDb, {
+      project_id: "p1",
+      logical_function_id: "lf-leaf",
+      kind: "function",
+      canonical_name: "main.Leaf",
+      c_signature: "func main.Leaf(x int) int",
+      confidence: 1.0,
+      source: "prepass",
+      updated_at: TS,
+    });
+    expect(calleeSignaturesChangedSince(reaDb, snapshot)).toBe(true);
+    expect(() => snapshotCalleeSignatures(reaDb, "lf-nope:s1")).toThrow(/unknown card/);
+  });
+});
 
 describe("config threshold default (D2)", () => {
   test("loadConfig defaults reportDepthFanInThreshold to 5", () => {

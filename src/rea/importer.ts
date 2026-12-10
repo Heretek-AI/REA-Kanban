@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { basename } from "node:path";
 import type { ReaConfig } from "../config";
 import type { ReaDb } from "../db/client";
 import {
@@ -13,7 +14,7 @@ import {
   insertSymbol,
 } from "../db/queries";
 import { slugifySymbol } from "../git/worktree";
-import { seedInitialCards } from "../scheduler/state-machine";
+import { demoteInconsistentReadyCards, seedInitialCards } from "../scheduler/state-machine";
 import { ensureContainer, ReaMcpClient } from "./client";
 import {
   type FunctionOrigin,
@@ -25,6 +26,7 @@ import {
 import {
   type BinaryOverviewNormalized,
   type InventoryRecord,
+  parseAnalyzeDossier,
   parseBinaryOverview,
   parseInventoryPageRow,
   parseInventorySummary,
@@ -37,11 +39,14 @@ import {
  * MERGE: pre-pass (unstrip) + REA dump → `binaries` /
  * `function_instances` / `logical_functions` (with `origin`) /
  * `logical_members` / `call_edges`. Canonical key = pre-pass Go symbol
- * path, else REA name, else `instance:<binary>:<address>` — never
- * guess-merged (D22: cross-binary keys come from the pre-pass, never
- * guessed). REA evidence is sliced per function at bundle time (D11);
- * the importer stores identity + edges + inventory, plus per-function
- * dossier evidence only where already fetched cheaply.
+ * path, else `instance:<binary>:<address>` — never guess-merged (D22:
+ * cross-binary keys come from the pre-pass, never guessed; PR1 #3 — the
+ * REA name is display-only without a proven Go symbol). Evidence
+ * (PR1 #1): strings inventories are paged and joined per instance by
+ * address, and `analyze_function` dossiers are fetched for OWN-logical
+ * instances only (paged batch with progress; a full 38k-dossier fetch
+ * at ~8s/function is prohibitive — see the evidence options below);
+ * re-import upserts never blank stored evidence (queries.ts CASE).
  *
  * AUTO-RESOLVE (D22): stdlib/runtime/vendor logicals with a recovered
  * signature get `symbols(source='prepass', confidence=1.0)` rows and NO
@@ -79,10 +84,20 @@ export function toHexAddress(value: number): string {
  * over-length results. F1 fix: append an 8-hex sha256 of the ORIGINAL
  * key unconditionally, so distinct keys can never share an id
  * (D22 never-guess-merge).
+ *
+ * PR1 #5: the id is also PROJECT-SCOPED (`lf:<pslug>-<phash8>:<slug>-<hash8>`)
+ * — `logical_functions.id` is a global PK, so the bare key-derived id
+ * collided across projects (same canonical key in two projects → PK
+ * conflict, second import silently merged into the first project's row).
+ * The project segment is `slugify(projectId)` + 8-hex sha256 of the raw
+ * projectId; the id stays stable within a project across platforms and
+ * remains a single path-safe segment for card/worktree ids (`:` is
+ * already used by card ids today).
  */
-export function logicalIdFor(canonicalKey: string): string {
+export function logicalIdFor(projectId: string, canonicalKey: string): string {
   const suffix = createHash("sha256").update(canonicalKey).digest("hex").slice(0, 8);
-  return `lf:${slugifySymbol(canonicalKey)}-${suffix}`;
+  const projectHash = createHash("sha256").update(projectId).digest("hex").slice(0, 8);
+  return `lf:${slugifySymbol(projectId)}-${projectHash}:${slugifySymbol(canonicalKey)}-${suffix}`;
 }
 
 /** Deterministic card id (project + logical + stage). */
@@ -115,22 +130,21 @@ export function normalizeReaRecord(record: InventoryRecord): ReaInstance {
 }
 
 /**
- * Canonical key for a merged instance (D22, never guessed):
- * Go symbol path from the pre-pass when present; else the REA name (when
- * it is a real name, not `FUN_…`); else `instance:<binary>:<address>`.
- * `FUN_…`/external-pseudo names never merge across binaries — an
- * `instance:` key is strictly per-binary.
+ * Canonical key for a merged instance (D22, never guessed; PR1 #3):
+ * Go symbol path from the pre-pass when present (the ONLY cross-binary
+ * merge key); else `instance:<binary>:<address>` — strictly per-binary.
+ * The REA name is DISPLAY only: two unrelated binaries both carrying a
+ * Ghidra name like `main.Hash` (or any shared helper name) must never
+ * merge by name alone.
  */
 export function canonicalKeyFor(
   binaryId: string,
   rea: ReaInstance,
   goSymbol: string | null,
 ): string {
+  void rea;
   if (goSymbol !== null && goSymbol.length > 0) {
     return goSymbol;
-  }
-  if (!rea.isExternalPseudo && rea.name.length > 0 && !rea.name.startsWith("FUN_")) {
-    return rea.name;
   }
   return `instance:${binaryId}:${rea.address}`;
 }
@@ -153,6 +167,10 @@ export interface MergeInstance {
   origin: FunctionOrigin;
   signature: string | null;
   file: string | null;
+  /** PR1 #1: per-instance evidence (dossier/strings); ""/"[]" when unfetched. */
+  decompiledC: string;
+  disassembly: string;
+  stringsJson: string;
 }
 
 export interface MergeLogical {
@@ -206,12 +224,16 @@ function mergedInstance(
     origin,
     signature: pre?.signature ?? null,
     file: pre?.file ?? null,
+    decompiledC: "",
+    disassembly: "",
+    stringsJson: "[]",
   };
 }
 
 /** Get-or-create a logical accumulator for one canonical key. */
 function logicalFor(
   logicalByKey: Map<string, MergeLogical>,
+  projectId: string,
   key: string,
   displayName: string,
   origin: FunctionOrigin,
@@ -220,7 +242,7 @@ function logicalFor(
   let logical = logicalByKey.get(key);
   if (logical === undefined) {
     logical = {
-      id: logicalIdFor(key),
+      id: logicalIdFor(projectId, key),
       canonicalKey: key,
       displayName,
       origin,
@@ -262,10 +284,15 @@ function mergeEdges(
 }
 
 export function planBinaryMerge(
+  projectId: string,
   binaryId: string,
   reaInstances: ReaInstance[],
   prepassFunctions: PrepassFunction[],
   prepassEdges: PrepassEdge[],
+  evidenceByAddress?: ReadonlyMap<
+    string,
+    { decompiledC: string; disassembly: string; stringsJson: string }
+  >,
 ): MergePlan {
   const prepassByAddr = new Map<string, PrepassFunction>();
   for (const fn of prepassFunctions) {
@@ -283,6 +310,12 @@ export function planBinaryMerge(
     const rea = reaByAddr.get(address);
     const pre = prepassByAddr.get(address);
     const instance = mergedInstance(binaryId, address, rea, pre);
+    const evidence = evidenceByAddress?.get(address);
+    if (evidence !== undefined) {
+      instance.decompiledC = evidence.decompiledC;
+      instance.disassembly = evidence.disassembly;
+      instance.stringsJson = evidence.stringsJson;
+    }
     instances.push(instance);
 
     // External pseudo-instances (`EXTERNAL:0xN` imports with no pre-pass
@@ -303,6 +336,7 @@ export function planBinaryMerge(
     const key = canonicalKeyFor(binaryId, fallback, instance.goSymbol);
     const logical = logicalFor(
       logicalByKey,
+      projectId,
       key,
       instance.goSymbol ?? instance.ghidraName,
       instance.origin,
@@ -401,10 +435,18 @@ export async function pageInventory(
       opts.timeoutMs,
     );
     const nr = (sc as { normalized_result?: unknown }).normalized_result as {
-      rows?: unknown[];
+      rows?: unknown;
       coverage?: { exhausted?: boolean };
     };
-    const rows = Array.isArray(nr?.rows) ? nr.rows : [];
+    // PR1 #7: a malformed later page (missing/non-array rows) is a typed
+    // error, never an empty terminal page — silently truncating here would
+    // import a partial inventory as if complete.
+    if (!Array.isArray(nr?.rows)) {
+      throw new Error(
+        `REA inventory page at offset ${offset} is malformed: normalized_result.rows is missing or not an array (refusing partial inventory)`,
+      );
+    }
+    const rows = nr.rows;
     if (rows.length === 0) {
       break;
     }
@@ -432,13 +474,79 @@ export interface ReaInventory {
   procedures: InventoryRecord[];
   stringsParentEvidenceId: string | null;
   stringsRowCount: number;
+  /** Paged `list_strings` rows (PR1 #1); empty when the strings page failed. */
+  strings: ReaStringRow[];
+}
+
+/** One paged `list_strings` inventory row (address → string value). */
+export interface ReaStringRow {
+  address: string;
+  value: string;
+}
+
+/**
+ * Page the `list_strings` retained inventory (PR1 #1): rows carry
+ * `{address, value}` per string. Tolerates the summary-less inline shape
+ * (small binaries) by reading `normalized_result` rows directly.
+ */
+export async function pageStringsInventory(
+  client: ReaMcpClient,
+  parentEvidenceId: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<ReaStringRow[]> {
+  const sc = await client.callTool(
+    "inspect_analysis_view",
+    {
+      source: { kind: "retained-evidence", evidence_id: parentEvidenceId },
+      view: { kind: "native-inventory", offset: 0, limit: INVENTORY_PAGE_LIMIT },
+    },
+    opts.timeoutMs,
+  );
+  const nr = (sc as { normalized_result?: unknown }).normalized_result as {
+    rows?: unknown;
+  };
+  // Same malformed-page discipline as pageInventory (PR1 #7 principle).
+  if (!Array.isArray(nr?.rows)) {
+    throw new Error(
+      "REA strings inventory page is malformed: normalized_result.rows is missing or not an array",
+    );
+  }
+  const out: ReaStringRow[] = [];
+  for (const row of nr.rows) {
+    const rec = (row as { record?: { address?: unknown; value?: unknown } }).record;
+    if (typeof rec?.address === "string" && typeof rec.value === "string") {
+      out.push({ address: rec.address.toLowerCase(), value: rec.value });
+    }
+  }
+  return out;
+}
+
+/**
+ * Join paged strings to instances by address (PR1 #1, cheap inventory
+ * join — no per-function calls). Returns address → JSON string array of
+ * that instance's string values (sorted, deduped).
+ */
+export function joinStringsByAddress(strings: ReaStringRow[]): Map<string, string> {
+  const byAddress = new Map<string, Set<string>>();
+  for (const s of strings) {
+    const key = s.address.toLowerCase();
+    const set = byAddress.get(key) ?? new Set<string>();
+    set.add(s.value);
+    byAddress.set(key, set);
+  }
+  const out = new Map<string, string>();
+  for (const [addr, values] of byAddress) {
+    out.set(addr, JSON.stringify([...values].sort()));
+  }
+  return out;
 }
 
 /**
  * Fetch REA procedures for the currently-open binary: `list_procedures`
- * (summary + retained parent), then page every `native-inventory` row.
- * `list_strings` is called for its parent/count (strings are attached to
- * instances at bundle time per D11, not stored whole at import).
+ * with `detail:"summary"` (PR1 #6 — omitted detail may return the inline
+ * array instead of the retained-summary shape the parser expects), then
+ * page every `native-inventory` row. `list_strings` is paged for real
+ * rows (PR1 #1) so per-instance `strings_json` is populated at import.
  */
 export async function fetchReaInventory(
   client: ReaMcpClient,
@@ -447,7 +555,7 @@ export async function fetchReaInventory(
   const overviewSc = await client.callTool("binary_overview", {}, opts.timeoutMs);
   const overview = parseBinaryOverview(overviewSc);
 
-  const listSc = await client.callTool("list_procedures", {}, opts.timeoutMs);
+  const listSc = await client.callTool("list_procedures", { detail: "summary" }, opts.timeoutMs);
   const summary = parseInventorySummary(listSc);
   const procedures = await pageInventory(client, summary.parent_evidence_id, {
     maxRows: opts.maxProcedures,
@@ -456,17 +564,76 @@ export async function fetchReaInventory(
 
   let stringsParentEvidenceId: string | null = null;
   let stringsRowCount = 0;
+  let strings: ReaStringRow[] = [];
   try {
-    const stringsSc = await client.callTool("list_strings", {}, opts.timeoutMs);
+    const stringsSc = await client.callTool("list_strings", { detail: "summary" }, opts.timeoutMs);
     const stringsSummary = parseInventorySummary(stringsSc);
     stringsParentEvidenceId = stringsSummary.parent_evidence_id;
     stringsRowCount = stringsSummary.summary?.row_count ?? 0;
+    strings = await pageStringsInventory(client, stringsParentEvidenceId, {
+      timeoutMs: opts.timeoutMs,
+    });
   } catch {
     // Strings inventory is non-load-bearing for identity; overview count stands.
     stringsRowCount = overview.string_count;
+    strings = [];
   }
 
-  return { overview, procedures, stringsParentEvidenceId, stringsRowCount };
+  return { overview, procedures, stringsParentEvidenceId, stringsRowCount, strings };
+}
+
+/**
+ * Fetch per-instance dossier evidence for the given addresses via
+ * `analyze_function {procedure, detail:"complete"}` (PR1 #1): pseudocode
+ * → `decompiled_c`, assembly lines → `disassembly`. Sequential paged
+ * batch (the MCP session is single-flight) with progress callbacks;
+ * cost is ~8s/function on the tiny-ELF capture (NOTES Spike C), so the
+ * live importer fetches dossiers for OWN-logical instances only —
+ * 38k own dossiers ≈ 84h at that rate, recorded as residual scope in
+ * NOTES (bundle-time lazy fetch is the W2 lane). Failures per function
+ * are recorded in {@link DossierFetchReport.failures} and never abort
+ * the import (identity/edges already landed).
+ */
+export interface DossierEvidence {
+  decompiledC: string;
+  disassembly: string;
+}
+
+export interface DossierFetchReport {
+  fetched: number;
+  failures: Array<{ address: string; error: string }>;
+}
+
+export async function fetchDossierEvidence(
+  client: ReaMcpClient,
+  addresses: string[],
+  opts: {
+    timeoutMs?: number;
+    onProgress?: (done: number, total: number, address: string) => void;
+  } = {},
+): Promise<{ evidence: Map<string, DossierEvidence>; report: DossierFetchReport }> {
+  const evidence = new Map<string, DossierEvidence>();
+  const failures: Array<{ address: string; error: string }> = [];
+  let done = 0;
+  for (const address of addresses) {
+    done += 1;
+    try {
+      const sc = await client.callTool(
+        "analyze_function",
+        { procedure: address, detail: "complete" },
+        opts.timeoutMs,
+      );
+      const dossier = parseAnalyzeDossier(sc);
+      evidence.set(address.toLowerCase(), {
+        decompiledC: dossier.pseudocode ?? "",
+        disassembly: (dossier.assembly ?? []).join("\n"),
+      });
+    } catch (cause) {
+      failures.push({ address, error: cause instanceof Error ? cause.message : String(cause) });
+    }
+    opts.onProgress?.(done, addresses.length, address);
+  }
+  return { evidence, report: { fetched: evidence.size, failures } };
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +684,15 @@ function persistMergePlan(
   },
 ): number {
   const existingBinary = getBinaryByPlatform(reaDb, ctx.projectId, ctx.platform);
+  // PR1 #4: a DIFFERENT-bytes binary under an occupied (project, platform)
+  // slot must reject — upserting under the old binary id would silently
+  // mix two binaries' instances. Identical sha = idempotent re-import.
+  // (Explicit replacement workflow is future work; typed reject here.)
+  if (existingBinary !== null && existingBinary.sha256 !== ctx.sha256) {
+    throw new Error(
+      `binary sha256 mismatch for project ${ctx.projectId} platform ${ctx.platform}: stored ${existingBinary.sha256} vs incoming ${ctx.sha256} (different bytes for the same slot — explicit replacement required, refusing to merge)`,
+    );
+  }
   if (existingBinary === null) {
     insertBinary(reaDb, {
       id: ctx.binaryId,
@@ -537,7 +713,9 @@ function persistMergePlan(
       is_external: inst.isExternal,
       is_thunk: inst.isThunk,
       size_bytes: inst.sizeBytes,
-      strings_json: "[]",
+      decompiled_c: inst.decompiledC,
+      disassembly: inst.disassembly,
+      strings_json: inst.stringsJson,
     });
   }
   let autoResolved = 0;
@@ -599,10 +777,30 @@ export async function importBinary(
   platform: string,
   opts: {
     containerPath?: string;
+    /** In-container targets mount root (PR1 #9); default `/targets`. */
+    targetsMount?: string;
     targetsDir?: string;
     workDir?: string;
     maxProcedures?: number;
     timeoutMs?: number;
+    /**
+     * Evidence at import (PR1 #1): strings are always joined when the
+     * strings inventory pages cleanly; dossiers (`analyze_function`
+     * complete) fetch for OWN-logical instances only when this is true
+     * (default true — sequential, progress via `onEvidenceProgress`).
+     * Set false for identity-only fast imports (evidence then lazy-fills
+     * at bundle time, W2 lane).
+     */
+    fetchEvidence?: boolean;
+    /** Progress callback for the dossier batch (done/total/address). */
+    onEvidenceProgress?: (done: number, total: number, address: string) => void;
+    /**
+     * Seed-once seam (PR1 #20): `importProject` imports every binary
+     * first, then seeds + reconciles ONCE over the complete merged
+     * graph. Direct `importBinary` callers leave this unset (seed+demote
+     * run per binary, as before, for single-binary imports).
+     */
+    skipSeed?: boolean;
     /** Pre-pass override (tests / offline fixtures); live default runs unstrip. */
     prepassOverride?: {
       functions: PrepassFunction[];
@@ -615,12 +813,21 @@ export async function importBinary(
       imageBase: string;
       procedureCount: number;
       stringCount: number;
+      /** Offline evidence fixture (PR1 #1 tests): address → evidence. */
+      evidenceByAddress?: ReadonlyMap<
+        string,
+        { decompiledC: string; disassembly: string; stringsJson: string }
+      >;
     };
   } = {},
 ): Promise<ImportReport> {
   const sha256 = sha256File(binaryPath);
   const binaryId = `bin:${projectId}:${platform}`;
-  const containerPath = opts.containerPath ?? `/targets/${platform}`;
+  // PR1 #9: derive the in-container path from the configured mount +
+  // the SELECTED binary's basename (never from the platform string —
+  // `live-magpie-smoke.sh` mounts files by basename under /targets).
+  const targetsMount = opts.targetsMount ?? "/targets";
+  const containerPath = opts.containerPath ?? `${targetsMount}/${basename(binaryPath)}`;
 
   // Pre-pass (D22) — pinned unstrip, argv spawn; pure-normalized records.
   const prepass = opts.prepassOverride ?? (await runPrepass(binaryPath));
@@ -630,11 +837,19 @@ export async function importBinary(
   let imageBase = "";
   let reaProcedureCount = 0;
   let reaStringCount = 0;
+  const evidenceByAddress: Map<
+    string,
+    { decompiledC: string; disassembly: string; stringsJson: string }
+  > = new Map();
   if (opts.reaOverride !== undefined) {
     reaProcedures = opts.reaOverride.procedures;
     imageBase = opts.reaOverride.imageBase;
     reaProcedureCount = opts.reaOverride.procedureCount;
     reaStringCount = opts.reaOverride.stringCount;
+    // Offline evidence fixture (tests): merged verbatim into the plan.
+    for (const [addr, ev] of opts.reaOverride.evidenceByAddress ?? []) {
+      evidenceByAddress.set(addr.toLowerCase(), ev);
+    }
   } else {
     await ensureContainer(config, { targetsDir: opts.targetsDir, workDir: opts.workDir });
     const client = new ReaMcpClient(config, { timeoutMs: opts.timeoutMs });
@@ -644,7 +859,15 @@ export async function importBinary(
         path: containerPath,
         provider_id: "ghidra",
       });
-      parseOpenBinaryResult(openSc);
+      // PR1 #2: the REA-opened digest must equal the host digest BEFORE
+      // any inventory fetch or DB write — a wrong/mismatched file in the
+      // container fails here, never mid-import.
+      const opened = parseOpenBinaryResult(openSc);
+      if (opened.sha256.toLowerCase() !== sha256.toLowerCase()) {
+        throw new Error(
+          `REA-opened binary sha256 mismatch: REA reports ${opened.sha256}, host file ${binaryPath} hashes to ${sha256} (refusing inventory fetch)`,
+        );
+      }
       const inventory = await fetchReaInventory(client, {
         maxProcedures: opts.maxProcedures,
         timeoutMs: opts.timeoutMs,
@@ -653,6 +876,57 @@ export async function importBinary(
       imageBase = inventory.overview.image_base;
       reaProcedureCount = inventory.overview.procedure_count;
       reaStringCount = inventory.overview.string_count;
+      // PR1 #1 (strings, cheap): paged list_strings joined by address.
+      const stringsByAddress = joinStringsByAddress(inventory.strings);
+      for (const [addr, stringsJson] of stringsByAddress) {
+        const existing = evidenceByAddress.get(addr);
+        if (existing !== undefined) {
+          existing.stringsJson = stringsJson;
+        } else {
+          evidenceByAddress.set(addr, { decompiledC: "", disassembly: "", stringsJson });
+        }
+      }
+      // PR1 #1 (dossiers): fetch complete dossiers for OWN-logical
+      // instances only — sequential batch with progress. The own set is
+      // pre-derived here by the same origin rule the merge applies
+      // (prepass origin, else reaOnlyOrigin).
+      if (opts.fetchEvidence !== false) {
+        const prepassByAddr = new Map<string, PrepassFunction>();
+        for (const fn of prepass.functions) {
+          prepassByAddr.set(toHexAddress(fn.address), fn);
+        }
+        const ownAddresses: string[] = [];
+        const seenOwn = new Set<string>();
+        for (const rec of reaProcedures) {
+          const inst = normalizeReaRecord(rec);
+          if (inst.isExternalPseudo) continue;
+          const pre = prepassByAddr.get(inst.address);
+          const origin = pre?.origin ?? reaOnlyOrigin(inst.name);
+          if (origin === "own" && !seenOwn.has(inst.address)) {
+            seenOwn.add(inst.address);
+            ownAddresses.push(inst.address);
+          }
+        }
+        if (ownAddresses.length > 0) {
+          const { evidence } = await fetchDossierEvidence(client, ownAddresses, {
+            timeoutMs: opts.timeoutMs,
+            onProgress: opts.onEvidenceProgress,
+          });
+          for (const [addr, dossier] of evidence) {
+            const existing = evidenceByAddress.get(addr);
+            if (existing !== undefined) {
+              existing.decompiledC = dossier.decompiledC;
+              existing.disassembly = dossier.disassembly;
+            } else {
+              evidenceByAddress.set(addr, {
+                decompiledC: dossier.decompiledC,
+                disassembly: dossier.disassembly,
+                stringsJson: "[]",
+              });
+            }
+          }
+        }
+      }
       await client.callTool("close_binary", {}).catch(() => undefined);
     } finally {
       await client.close();
@@ -660,7 +934,14 @@ export async function importBinary(
   }
 
   const reaInstances = reaProcedures.map(normalizeReaRecord);
-  const plan = planBinaryMerge(binaryId, reaInstances, prepass.functions, prepass.edges);
+  const plan = planBinaryMerge(
+    projectId,
+    binaryId,
+    reaInstances,
+    prepass.functions,
+    prepass.edges,
+    evidenceByAddress,
+  );
   const now = new Date().toISOString();
 
   const autoResolved = reaDb.immediateTransaction(() =>
@@ -676,7 +957,17 @@ export async function importBinary(
     }),
   );
 
-  const cardsSeeded = reaDb.immediateTransaction(() => seedCards(reaDb, projectId, config));
+  // PR1 #20: seed (and reconcile) here for single-binary imports; the
+  // project path passes skipSeed so seeding happens ONCE over the
+  // complete merged graph instead of per-binary order-dependent passes.
+  const cardsSeeded =
+    opts.skipSeed === true
+      ? 0
+      : reaDb.immediateTransaction(() => {
+          const n = seedCards(reaDb, projectId, config);
+          demoteInconsistentReadyCards(reaDb, projectId);
+          return n;
+        });
 
   return {
     projectId,
@@ -733,9 +1024,12 @@ export interface ProjectImportReport {
 
 /**
  * Import every binary of a project (D5: one project, both binaries).
- * Each binary imports independently through {@link importBinary};
- * cross-binary logical merging happens by canonical Go-symbol key in the
- * upserts (second binary's members join the first's logicals).
+ * Each binary imports through {@link importBinary} with `skipSeed`;
+ * cards are seeded + reconciled ONCE after all binaries land (PR1 #20:
+ * per-binary seeding made readiness order-dependent — a caller seeded
+ * `ready` against the Linux-only graph could be wrong once Windows
+ * edges arrived). Cross-binary merging happens by canonical Go-symbol
+ * key in the upserts (second binary's members join the first's logicals).
  */
 export async function importProject(
   reaDb: ReaDb,
@@ -750,8 +1044,20 @@ export async function importProject(
   const reports: ImportReport[] = [];
   for (const b of binaries) {
     reports.push(
-      await importBinary(reaDb, config, projectId, b.binaryPath, b.platform, b.opts ?? {}),
+      await importBinary(reaDb, config, projectId, b.binaryPath, b.platform, {
+        ...(b.opts ?? {}),
+        skipSeed: true,
+      }),
     );
+  }
+  // Seed-once over the complete merged graph + reconcile (PR1 #20/#21).
+  const cardsSeeded = reaDb.immediateTransaction(() => {
+    const n = seedCards(reaDb, projectId, config);
+    demoteInconsistentReadyCards(reaDb, projectId);
+    return n;
+  });
+  for (const report of reports) {
+    report.cardsSeeded = cardsSeeded;
   }
   return {
     projectId,

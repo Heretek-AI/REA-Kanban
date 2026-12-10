@@ -10,7 +10,7 @@
     "typecheck": "bunx --bun tsc --noEmit",
     "lint": "bunx --bun @biomejs/biome check .",
     "lint:fix": "bunx --bun @biomejs/biome check --write .",
-    "test": "bun test",
+    "test": "bun test tests/agents.test.ts tests/db.test.ts tests/dispatch.test.ts tests/e2e.test.ts tests/gates.test.ts tests/golden.test.ts tests/oracle.test.ts tests/rea.test.ts tests/scheduler.test.ts tests/server.test.ts tests/similarity.test.ts tests/symbols.test.ts tests/worktree.test.ts",
     "test:e2e": "bun test tests/e2e.test.ts"
   },
   "dependencies": {

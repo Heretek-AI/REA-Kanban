@@ -146,12 +146,21 @@ export function GraphPane({
               const p = layout.pos.get(n.id);
               if (p === undefined) return null;
               return (
-                // biome-ignore lint/a11y/noStaticElementInteractions: SVG node click opens the card (mouse affordance for the graph pane)
+                // biome-ignore lint/a11y/useSemanticElements: SVG <g> node — role=button + tabIndex + Enter/Space is the keyboard-operable pattern (#38); no HTML element preserves the positioned SVG layout.
                 <g
                   key={n.id}
                   transform={`translate(${p.x} ${p.y})`}
                   className="cursor-pointer"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Open card for ${n.label} (${n.canonicalKey})`}
                   onClick={() => openLogical(n.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      openLogical(n.id);
+                    }
+                  }}
                 >
                   <rect
                     width={NODE_W}

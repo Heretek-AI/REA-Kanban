@@ -1,4 +1,5 @@
 import type { ReaDb } from "../db/client";
+import { getCard } from "../db/queries";
 import { listExportedSymbols } from "../symbols/exporter";
 import { type ProposeResult, proposeSymbol, type SymbolProposalInput } from "../symbols/registry";
 
@@ -33,6 +34,11 @@ export const BOARD_MCP_TOOLS = [
       type: "object",
       properties: {
         address: { type: "string", description: "Instance address in any binary, e.g. 0x401000" },
+        binary: {
+          type: "string",
+          description:
+            "Binary selector (platform or sha256 prefix) disambiguating an address present in multiple binaries",
+        },
         go_symbol: {
           type: "string",
           description: "Go symbol path (canonical key), e.g. main.main",
@@ -106,10 +112,29 @@ interface JsonRpcResponse {
 export function handleBoardMcpRequest(
   reaDb: ReaDb,
   projectId: string,
-  request: JsonRpcRequest,
+  request: unknown,
 ): JsonRpcResponse | null {
-  const id = request.id ?? null;
-  const method = request.method ?? "";
+  // PR1#17: a null / non-object / method-less frame must never crash
+  // the stdio loop — answer with an invalid-request error instead.
+  if (
+    request === null ||
+    typeof request !== "object" ||
+    Array.isArray(request) ||
+    typeof (request as JsonRpcRequest).method !== "string"
+  ) {
+    const rid =
+      request !== null && typeof request === "object" && !Array.isArray(request)
+        ? ((request as JsonRpcRequest).id ?? null)
+        : null;
+    return {
+      jsonrpc: "2.0",
+      id: rid,
+      error: { code: -32600, message: "Invalid Request: expected an object with a string method" },
+    };
+  }
+  const req = request as JsonRpcRequest;
+  const id = req.id ?? null;
+  const method = req.method ?? "";
 
   if (method.startsWith("notifications/")) return null;
 
@@ -131,7 +156,7 @@ export function handleBoardMcpRequest(
       case "tools/list":
         return ok({ tools: BOARD_MCP_TOOLS });
       case "tools/call": {
-        const params = (request.params ?? {}) as Record<string, unknown>;
+        const params = (req.params ?? {}) as Record<string, unknown>;
         const name = typeof params.name === "string" ? params.name : "";
         const args = (params.arguments ?? {}) as Record<string, unknown>;
         const toolResult = callBoardTool(reaDb, projectId, name, args);
@@ -190,23 +215,42 @@ function toolGetSymbol(
 ): Record<string, unknown> {
   const address = typeof args.address === "string" ? args.address : undefined;
   const goSymbol = typeof args.go_symbol === "string" ? args.go_symbol : undefined;
+  const binarySel = typeof args.binary === "string" ? args.binary : undefined;
   if (address === undefined && goSymbol === undefined) {
     return toolError("rea_get_symbol requires address or go_symbol");
   }
   const symbols = listExportedSymbols(reaDb, projectId);
-  let found: (typeof symbols)[number] | undefined;
   if (address !== undefined) {
     const needle = address.toLowerCase();
-    found = symbols.find((s) => s.instances.some((i) => i.address.toLowerCase() === needle));
-  } else if (goSymbol !== undefined) {
-    found = symbols.find(
+    // PR1#19: an address may exist in several binaries. Without a
+    // selector an ambiguous (>1) match is an ERROR, never an arbitrary
+    // first match; with one, filter to instances in that binary
+    // (platform or sha256-prefix match, case-insensitive).
+    const matches = symbols.filter((s) =>
+      s.instances.some((i) => {
+        if (i.address.toLowerCase() !== needle) return false;
+        if (binarySel === undefined) return true;
+        const sel = binarySel.toLowerCase();
+        return i.platform.toLowerCase() === sel;
+      }),
+    );
+    if (matches.length > 1 && binarySel === undefined) {
+      return toolError(
+        `ambiguous address ${address}: matches ${matches.length} symbols across binaries; pass binary (platform) to select`,
+      );
+    }
+    return toolOk(matches[0] ?? null);
+  }
+  if (goSymbol !== undefined) {
+    const found = symbols.find(
       (s) =>
         s.canonical_key === goSymbol ||
         s.canonical_name === goSymbol ||
         s.instances.some((i) => i.go_symbol === goSymbol),
     );
+    return toolOk(found ?? null);
   }
-  return toolOk(found ?? null);
+  return toolOk(null);
 }
 
 function toolSearchSymbols(
@@ -252,20 +296,65 @@ function toolListCalleeSymbols(
   return toolOk(symbols);
 }
 
+/** Validate propose-evidence shape: `{anchors:[…]}` or a bare array; every anchor an object with string sha/address. */
+function validateEvidence(evidence: unknown): string | null {
+  if (evidence === null || evidence === undefined)
+    return "rea_propose_symbol requires evidence (object with anchors, or anchor array)";
+  const anchors: unknown = Array.isArray(evidence)
+    ? evidence
+    : (evidence as Record<string, unknown>).anchors;
+  if (!Array.isArray(anchors)) return "evidence.anchors must be an array of anchors";
+  for (const [i, a] of anchors.entries()) {
+    if (a === null || typeof a !== "object" || Array.isArray(a))
+      return `evidence.anchors[${i}] must be an object`;
+    const rec = a as Record<string, unknown>;
+    if (typeof rec.binary_sha256 !== "string" || rec.binary_sha256.length === 0)
+      return `evidence.anchors[${i}] requires binary_sha256 (string)`;
+    if (typeof rec.address !== "string" || rec.address.length === 0)
+      return `evidence.anchors[${i}] requires address (string)`;
+    const kinds = ["disasm_offset", "string_xref", "rtype_va"] as const;
+    const present = kinds.filter((k) => rec[k] !== undefined);
+    if (present.length === 0)
+      return `evidence.anchors[${i}] requires one of disasm_offset|string_xref|rtype_va`;
+    const bad = present.find(
+      (k) =>
+        (k === "disasm_offset" && typeof rec[k] !== "number") ||
+        (k === "rtype_va" && typeof rec[k] !== "number") ||
+        (k === "string_xref" && typeof rec[k] !== "string"),
+    );
+    if (bad !== undefined) return `evidence.anchors[${i}].${bad} has the wrong type`;
+  }
+  return null;
+}
+
 function toolProposeSymbol(
   reaDb: ReaDb,
-  _projectId: string,
+  projectId: string,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
   const invalid = (msg: string): Record<string, unknown> => toolError(msg);
-  if (typeof args.cardId !== "string") return invalid("rea_propose_symbol requires cardId");
+  if (typeof args.cardId !== "string" || args.cardId.length === 0)
+    return invalid("rea_propose_symbol requires cardId");
+  // PR1#16: the server is bound to ONE project (mcp-serve <projectId>);
+  // a card from any other project is rejected before any write.
+  const card = getCard(reaDb, args.cardId);
+  if (card === null) return invalid(`rea_propose_symbol: unknown card ${args.cardId}`);
+  if (card.project_id !== projectId) {
+    return invalid(
+      `rea_propose_symbol: card ${args.cardId} belongs to project ${card.project_id}, this server is bound to ${projectId}`,
+    );
+  }
   const kind = args.kind;
   if (kind !== "function" && kind !== "global" && kind !== "struct" && kind !== "enum") {
     return invalid("rea_propose_symbol requires kind ∈ function|global|struct|enum");
   }
-  if (typeof args.proposedName !== "string")
+  if (typeof args.proposedName !== "string" || args.proposedName.length === 0)
     return invalid("rea_propose_symbol requires proposedName");
-  if (args.evidence === undefined) return invalid("rea_propose_symbol requires evidence");
+  // PR1#18: validate the evidence container + anchors HERE, before the
+  // registry dereferences them (evidence:null / wrong shapes fail as a
+  // tool validation error, never a crash).
+  const evErr = validateEvidence(args.evidence);
+  if (evErr !== null) return invalid(evErr);
   const input: SymbolProposalInput = {
     cardId: args.cardId,
     kind,

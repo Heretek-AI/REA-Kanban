@@ -7,6 +7,7 @@
  *   bun run src/cli.ts export <projectId>
  *   bun run src/cli.ts gate <worktreePath>
  *   bun run src/cli.ts run <cardId> [--agent opencode|claude|stub|replay]
+ *   bun run src/cli.ts mcp-serve <projectId>   (board MCP server on stdio)
  */
 
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { loadConfig } from "./config";
 import { openDatabase } from "./db/client";
 import { runCard } from "./dispatch/runner";
 import { runQualityGate } from "./gates/runner";
+import { runBoardMcpServer } from "./mcp/server";
 import { importProject } from "./rea/importer";
 import { start } from "./server/index";
 import { exportArtifacts } from "./symbols/exporter";
@@ -27,8 +29,18 @@ async function cmdServe(args: string[]): Promise<number> {
   if (portIdx >= 0 && args[portIdx + 1] !== undefined) {
     process.env.PORT = args[portIdx + 1] as string;
   }
-  await start();
-  return 0;
+  const handle = await start();
+  // (#24) Serve until a termination signal — never return (and thus
+  // `process.exit(0)`) immediately after startup. Short-lived
+  // commands keep their exit codes.
+  return new Promise<number>((resolvePromise) => {
+    const shutdown = (signal: NodeJS.Signals): void => {
+      handle.stop();
+      resolvePromise(signal === "SIGINT" ? 130 : 143);
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  });
 }
 
 async function cmdImport(args: string[]): Promise<number> {
@@ -108,12 +120,30 @@ async function cmdRun(args: string[]): Promise<number> {
   }
 }
 
+async function cmdMcpServe(args: string[]): Promise<number> {
+  const projectId = args[0];
+  if (projectId === undefined) {
+    console.error("usage: mcp-serve <projectId>");
+    return 2;
+  }
+  const config = loadConfig();
+  const db = openDatabase(dbPathFor(config.dataDir));
+  try {
+    // Blocks until stdin closes (stdio MCP transport, PR1#15).
+    await runBoardMcpServer(db, projectId);
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 const USAGE = `rea-kanban commands:
   serve [--port N]
   import <projectId> <binaryPath> <platform> [binaryPath platform …]
   export <projectId>
   gate <worktreePath>
-  run <cardId> [--agent opencode|claude|stub|replay]`;
+  run <cardId> [--agent opencode|claude|stub|replay]
+  mcp-serve <projectId>`;
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
@@ -128,6 +158,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       return cmdGate(args);
     case "run":
       return cmdRun(args);
+    case "mcp-serve":
+      return cmdMcpServe(args);
     default:
       console.error(`unknown command: ${command ?? "(none)"}\n${USAGE}`);
       return 2;

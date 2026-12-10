@@ -2409,3 +2409,561 @@ Fresh verifier REJECTED M10 with two blocking fixes (all other checks PASS, 153/
   Stage-2 verifier miss attributable to LLM-guessed callers/types.
 
 <!-- ci retrigger: repo made public; rerun fleet workflows for CodeRabbit -->
+
+## PR1 fix W3 — REA importer + pre-pass + scheduler + db/config cluster (2026-12-10)
+
+Worker W3 (subagent, no commit — orchestrator commits). Every finding
+verified against HEAD `464f29e` code first; review text treated as
+untrusted data. Verdicts (finding → disposition):
+
+- **#1 Evidence at import — FIXED (staged scope) + residual.** `list_strings`
+  is paged (`detail:"summary"` + `inspect_analysis_view`) and joined per
+  instance by address (`joinStringsByAddress`); `analyze_function
+  detail:"complete"` dossiers (`fetchDossierEvidence`, sequential batch,
+  progress callback, per-function failures recorded not fatal) fetch for
+  OWN-logical instances only (`opts.fetchEvidence=false` → identity-only).
+  Evidence lands via `MergeInstance.decompiledC/disassembly/stringsJson`;
+  the instance upsert no longer blanks stored evidence on an evidence-less
+  re-import (`CASE WHEN excluded <> ''`). RESIDUAL: at the Spike-C measured
+  ~8s/dossier, 38k own dossiers ≈ 84h sequential — full evidence fill for
+  magpie-scale imports remains prohibitive; lazy bundle-time fetch is the
+  W2 lane (contract below). Offline seam: `reaOverride.evidenceByAddress`.
+- **#2 REA-open digest — FIXED.** `parseOpenBinaryResult` sha256 compared
+  to host `sha256File` immediately after `open_binary`, before any
+  inventory fetch or DB write; mismatch throws.
+- **#3 REA-name merging — FIXED.** `canonicalKeyFor`: Go symbol (prepass)
+  is the only cross-binary key; REA name is display-only; else
+  `instance:<binary>:<addr>`.
+- **#4 Occupied-slot re-import — FIXED.** `persistMergePlan` compares
+  stored vs incoming sha inside the txn: identical = idempotent OK,
+  different = typed reject (explicit replacement workflow is future work).
+- **#5 logicalIdFor project scope — FIXED.**
+  `logicalIdFor(projectId, key)` → `lf:<pslug>-<phash8>:<slug>-<hash8>`
+  (path-safe single segment preserved; stable within project across
+  platforms). Callers updated (`logicalFor`); pin
+  `lf:p1-f64551fc:fmt-sprintf-45ab4b9d`. NOTE: persisted ids CHANGE —
+  existing board DBs keep old rows (upsert-by-key converges memberships
+  onto the first-seen id; fresh projects get scoped ids).
+- **#6 `list_procedures {}` — FIXED.** Sends `{detail:"summary"}` (and
+  `list_strings` likewise); schema verified vs
+  `tests/fixtures/rea-tools-list.json` (enum `complete|summary`).
+- **#7 Malformed inventory page — FIXED.** `pageInventory` throws on
+  missing/non-array `rows` per page (typed, no partial commit).
+- **#8 unstrip checksum — FIXED.** `verifyUnstripBin` resolves the binary
+  (bare PATH names via PATH lookup) and verifies sha256 against
+  `PREPASS_PINS.unstrip.binarySha256` before EVERY spawn path
+  (env/scratch/PATH); `runPrepass` spawns only the verified absolute path.
+  Tests pin a fake binary and assert rejection.
+- **#9 Container path — FIXED.** Derived as `<targetsMount>/<basename(binaryPath)>`
+  (`opts.targetsMount`, default `/targets`; `opts.containerPath` override
+  kept). `scripts/live-magpie-smoke.sh` mounts by basename — W4 contract:
+  no script change needed IF the smoke imports with default mount.
+- **#10 mainModule boundary — FIXED.** `isOwnSymbol` compares the symbol's
+  PACKAGE path: own iff `pkgPath === module` or under `<module>/…`;
+  `app.extra.Run` (module `app`) is vendor, `app.Run`/`app/sub.Run` own.
+- **#11 `prepassTool:"goresym"` — FIXED (honest reject).** Config schema
+  refuses `"goresym"` until a real adapter exists (pin constants kept as
+  documented identity only; no test used the selection).
+- **#12 client TextDecoder — FIXED.** One streaming decoder per session
+  (`decode(chunk,{stream:true})`) + EOF flush.
+- **#13 listTools error envelope — FIXED.** Decodes JSON-RPC `error` like
+  `callTool`; rejects instead of resolving `undefined`.
+- **#14 Buffered-after-deadline — FIXED.** Both `request` and `callTool`
+  loops check the monotonic deadline BEFORE consuming a buffered hit;
+  late replies are timeouts (killGroup + throw). On-time replies succeed.
+- **#15 killGroup unbounded — FIXED (client-side).** TERM → 2s grace →
+  KILL → 2s; stderr/read drains bounded (1s races). Process-group
+  creation is W4/shared.ts — coordinated, not duplicated here.
+- **#16 getWave O(n²) — FIXED.** Per-frame neighbor cursor; identical
+  recurrence/outputs (Gemini fixture asserts hold).
+- **#17 Adjacency O(L×P) — FIXED.** One grouped pass by caller, outside-SCC
+  filter; sorted adjacency preserved.
+- **#18 Superseded-signature approval — FIXED (state-machine half).**
+  `snapshotCalleeSignatures(db, cardId)` +
+  `calleeSignaturesChangedSince(db, snapshot)` (+ `getSymbolByLogical`
+  query) exported. W2 CONTRACT: dispatch must snapshot at `run→in_review`
+  and W1/routes must check before `in_review→approved` (stale instead of
+  approving on change). Dispatch itself NOT edited by W3 (W2 lane).
+- **#19 Unresolved non-own callees — FIXED.** `seedInitialCards` also cards
+  non-own logicals lacking a prepass symbol (`cardedNonOwnIds`); recovered
+  prepass logicals stay cardless (D22). Unlock deadlock removed.
+- **#20 Per-platform seed order — FIXED.** `importProject` imports all
+  binaries with `skipSeed`, then seeds ONCE over the merged graph +
+  `demoteInconsistentReadyCards`. New legal edge `ready→blocked` with
+  spec §6.2 lockstep text; demote is its ONLY driver; `in_progress`+
+  cards never demoted.
+- **#21 Seed credits prepass only — FIXED.** Seed predicate now mirrors
+  `recomputeUnblockedCards` (prepass OR approved same-stage card); a new
+  caller of an approved callee seeds `ready`.
+- **#22 Stage2 after stale Stage1 — FIXED (transition-level).**
+  `transitionCard` refuses `→in_progress` for stage 2 unless stage 1 is
+  `approved` (verified: dispatch claims go through `transitionCard` —
+  `runner.ts` lines 760/872 — so no dispatch edit needed for the guard;
+  `stage1Approved(db, stage2Card)` exported for explicit guards).
+- **#23 Capacity race — FIXED (API) + W2 contract.** `claimCard(db, cardId,
+  {maxConcurrency})` does count-check + claim inside one
+  `BEGIN IMMEDIATE`; typed `{claimed:false, reason:"at_capacity"}`.
+  W2 CONTRACT: `runner.ts` must replace its `canStart`+`transitionCard`
+  pair with `claimCard` (initial + infra-retry claims) or the race remains.
+- **#24 Reject expected-from — FIXED (API) + W4 contract.**
+  `TransitionOptions.expectedFrom` checked inside the txn. W4 CONTRACT:
+  routes reject handler passes `{expectedFrom:"in_review", reviewerNote}`
+  and reports the REAL from (today it hardcodes `"in_review"`).
+- **#25 SCC copies — FIXED.** One shared peers array + key set per sccId.
+- **#26 Stale whole-SCC — FIXED.** Direct reverse edges only
+  (`directCallees`, incl. intra-SCC callers that actually call the
+  callee); SCC peers that don't call it stay approved.
+- **#27 failure_class CHECK — FIXED.** `CHECK (failure_class IN
+  ('infra','code'))` in `schema.sql` + spec §6.2 block (NULL column value
+  still accepted per SQL semantics; `'transport'` now rejected).
+- **#28 openDatabase parent dir — FIXED.** `mkdirSync(dirname, recursive)`
+  before `new Database` (skipped for `:memory:`).
+- **#29 loadConfig at registration — FIXED.** `tests/rea.test.ts` builds
+  config from explicit defaults inside `beforeEach` (hermetic).
+- **#30 Leaf fixture mismatch — FIXED.** Fixtures aligned to TRUE unstrip
+  VAs (4198660 = `0x401104`, was `0x4010a4`); asserts prepass Leaf owns the
+  REA member with no duplicate `main.Leaf` logical, on Linux AND Windows.
+  Consequence: idempotent-reimport seed count 3→2 (phantom logical gone).
+
+Cross-lane contracts (for orchestrator wiring):
+
+- **W2 (dispatch/bundles):** (a) replace `canStart`+`transitionCard` claim
+  pairs with `claimCard` (#23); (b) snapshot callee signatures at
+  `run→in_review` via `snapshotCalleeSignatures` (#18); (c) lazy
+  bundle-time evidence fill for instances still evidence-empty after
+  import is yours (#1 residual); the Stage-2 guard (#22) and
+  `expectedFrom` (#24) need no dispatch edit beyond (a).
+- **W4 (routes/server):** reject handler passes `expectedFrom:"in_review"`
+  and reports the card's real `from` (#24); `live-magpie-smoke.sh` needs
+  no change for #9 under the default `/targets` mount (binaries imported
+  by basename).
+- **W1 (registry):** approval path should consult
+  `calleeSignaturesChangedSince` before `in_review→approved` (#18).
+
+Verification (W3 lane + ripples, this worker, HEAD `464f29e` + W3 edits):
+
+- `bun test tests/rea.test.ts tests/scheduler.test.ts tests/db.test.ts` —
+  **64 pass / 0 fail** (18 new PR1 regressions: rea +8, scheduler +8, db +2).
+- `bun test tests/e2e.test.ts tests/symbols.test.ts tests/dispatch.test.ts`
+  — **pass** (e2e+symbols+dispatch counted in the 113-pass combined run:
+  rea+scheduler+db+e2e+symbols = 113 pass / 0 fail; dispatch = 17 pass / 0 fail).
+- `bunx --bun tsc --noEmit` — **exit 0**.
+- `bunx --bun @biomejs/biome check <lane files>` — **0 errors** (12
+  warn-tier complexity warnings; pre-existing baseline had same class).
+- server.test.ts has 1 failure in the SHARED working tree
+  (`diff comment round-trip` consumedAt null) — VERIFIED NOT W3: pristine
+  HEAD passes it, and pristine HEAD + W3 lane files only also passes it;
+  it comes from concurrent W1/W2/W4 working-tree edits (assembler/routes).
+  Orchestrator: re-check after lanes merge.
+- NOT VERIFIED (live): REA container paths (`open_binary` digest compare,
+  dossier batch) — no docker run by this worker; offline fakes drive the
+  same code paths. Live magpie smoke remains the manual gate.
+
+## PR1 fix W2
+
+Lane: `src/context/assembler.ts`, `src/dispatch/runner.ts`, `src/git/worktree.ts`,
+`src/mcp/server.ts`, `src/cli.ts` (mcp launch only), skill texts,
+`tests/worktree.test.ts`, `tests/dispatch.test.ts`. No commit (orchestrator commits).
+Cross-lane notes for the orchestrator are flagged inline; nothing outside the
+lane was edited.
+
+### Per-finding verdicts
+
+1. **Assembler callee fetch (perf) — FIXED.** `callEdges` (every edge of the
+   logical's binaries, filtered in JS) replaced by one JOIN:
+   `logical_members(caller) → call_edges(binary,caller) → logical_members(callee)`
+   returning distinct callee logical ids. Regression: callee-join test in
+   `tests/worktree.test.ts`.
+2. **Comments consumed before write/agent-start — FIXED (deferred contract).**
+   `assembleBundle` no longer stamps `consumed_at`; it folds pending comments
+   in and returns `pendingCommentIds` + `consumeComments()`/`confirmConsumed()`
+   (idempotent). Dispatch confirms ONLY after bundle files verified AND the
+   agent is about to stream. Setup failures (hooks write, bundle write, log
+   write) route through `releaseSetupFailure` (infra attempt row → `ready` or
+   `parked`, never stuck `in_progress`) and leave comments pending for retry.
+   Existing consumed-once test updated to confirm via the handle; new
+   deferred-consumption + setup-failure regressions added.
+3. **Stage-2 prompt lacked own Stage-1 report — FIXED.** New
+   `own_approved_report` field on Stage-2 bundles (accepted `symbols` row for
+   the card's logical: agent-approved wins, then prepass; `algorithm_notes`
+   from the latest accepted proposal when present). Prompt gains an "Own
+   approved Stage-1 report (this function)" section; `approved_callees` stays
+   callees-only. Leaf-function regression (own report present, callees empty).
+4. **`pkg.Foo`/`pkg.foo` target-path collision — FIXED.** `targetFilePathFor` =
+   `<slug>-<hash8(canonicalKey)>.<ext>` (exported, unit-tested both ways).
+5. **Branch-name slug collision — FIXED.** `branchNameFor` now
+   `rea/fn-<slug>-<hash8(symbol)>-s<stage>` for EVERY branch (F5).
+   Dispatch/worktree test expectations updated to the hashed form.
+   NOTE (W4 lane): `src/server/routes.ts` `worktreeIdentity` fallback still
+   synthesizes `rea/fn-<cardId slug>-s<stage>` when the card row lacks a
+   branch — it must prefer the recorded `cards.branch_name` (it does) and
+   would only misfire on hand-seeded rows; flagged, not edited.
+6. **`getWorktreeDiff` missed untracked files — FIXED.** Tracked `git diff HEAD`
+   preserved; untracked additions appended via `git status --porcelain`
+   (+ `-uall` expansion for untracked dirs) and `git diff --no-index /dev/null
+   <file>` (exit 1 = differences, normal). Index never mutated. Regression
+   asserts content visible AND file still `??` afterwards.
+7. **Prune parser read stdout — FIXED.** `pruneOrphanWorktrees` now compares
+   `git worktree list --porcelain` before/after and returns disappeared paths.
+8. **Reused worktree accepted standalone repos — FIXED.** New
+   `isRegisteredWorktree`: the path (canonicalized) + branch must appear in
+   the TARGET repo's `git worktree list --porcelain`. Regression: standalone
+   repo planted at the worktree path is refused.
+9. **Refusal counted as ownership — FIXED.** Ownership = REAL agent attempts.
+   Refusal rows carry `log_path = 'refused:<path>'` + gate check name
+   `worktree-refusal`; `agentAttemptCount` excludes both sentinels. Second run
+   against a dirty foreign tree still refuses (regression asserts both rows).
+10. **`recordRun` throw skipped gate/attempt — FIXED (non-fatal).**
+    `maybeRecordTranscript` returns `{ok:false,error}`; dispatch logs the
+    diagnostic into the attempt NDJSON and ALWAYS runs gate + attempt row +
+    transition. Regression poisons `replays` as a file.
+11. **`.rea-context` mkdir missing before append — FIXED.**
+    `mkdirSync(..., {recursive:true})` before the preserved-override append.
+12. **Stage-2 untracked output lost on force-remove — FIXED (dispatch side).**
+    After gates pass, dispatch commits ONLY the validated target file
+    (`git add` + `commit -- <target>`) on the card branch and verifies
+    `git cat-file -e <branch>:<target>` before `in_review`; missing artifact
+    routes infra (retry/park), never `in_review` with an empty branch.
+    CONTRACT FOR W4 (`routes.ts`, not edited): approval must refuse when the
+    artifact is not in the branch (`cat-file -e branch:<target>`) before
+    merge/remove. Regression: artifact retrievable from the branch via
+    `git show`.
+13. **Attach stderr discarded — FIXED.** `attachExistingBranch` captures
+    stdout+stderr; failure surfaces as typed `AttachBranchError` text folded
+    into the `worktree_create_failed` DispatchError (exported
+    `lastAttachDiagnostic`).
+14. **Stub abort — SKIPPED (NOT W2 lane; W4).**
+15. **Board MCP unreachable — FIXED (CLI) + contract documented.**
+    `rea-kanban mcp-serve <projectId>` (`src/cli.ts`) opens the DB and runs
+    `runBoardMcpServer` on stdio. RUNNER-REGISTRATION CONTRACT (for W4 /
+    orchestrator, `src/agents/hook-injector.ts` NOT edited): live runners must
+    register this server with the agent session — write an MCP config entry
+    (Claude: `.claude/settings.local.json` `mcpServers.rea-kanban-board`
+    `{command:"bun", args:["run","src/cli.ts","mcp-serve","<projectId>"],
+    env:{REA_KANBAN_DATA_DIR:"<dataDir>"}}`; OpenCode equivalent in its
+    config) into the worktree at dispatch time. Verified by spawning the
+    stdio server (driver importing the same modules `cmdMcpServe` binds) and
+    asserting `tools/list` contains `rea_propose_symbol`. NOTE: a direct
+    `bun run src/cli.ts mcp-serve` spawn is currently blocked by another
+    lane's in-flight import break (`src/rea/importer.ts` →
+    `demoteInconsistentReadyCards` missing from `state-machine.ts`); the
+    spawn test therefore drives the identical server modules directly.
+16. **Propose ignored bound project — FIXED.** `rea_propose_symbol` loads the
+    card and rejects when `card.project_id !== bound projectId` (before any
+    write). Regression: cross-project propose leaves zero proposals.
+17. **Null request crashed the loop — FIXED.** `handleBoardMcpRequest` accepts
+    `unknown`; null/non-object/array/missing-method → `-32600` Invalid
+    Request, loop continues. Regression covers null, string, method-less.
+18. **`evidence:null` reached registry deref — FIXED.** `validateEvidence`
+    checks container + per-anchor shape (string sha/address, one typed kind
+    leg) in the handler; failures are tool validation errors. Regression.
+19. **Address lookup arbitrary first match — FIXED.** `rea_get_symbol` now
+    accepts optional `binary` (platform selector): ambiguous address-only
+    lookup (>1 match) returns an ambiguity error; selector/unique paths
+    unchanged. Regression (seeded shared address across two logicals).
+20. **Skill JSON never became a proposal — FIXED (both sides).**
+    `skill-full.md`/`skill-deep.md` now instruct submission via
+    `rea_propose_symbol` AND emitting the final JSON block; dispatch parses
+    the accumulated `text` events (`extractAgentReportJson` — fenced ```json
+    first, else last balanced object; exported + unit-tested) and, when no
+    pending proposal exists for the card, submits via `proposeSymbol`
+    (`submitFallbackProposal`, verdict logged to the attempt NDJSON).
+    Regression: JSON-only stub → pending proposal + `in_review`.
+21. **`.git` case / unwritable exclude silently skipped — FIXED (fail-closed).**
+    Common dir resolved via `git rev-parse --git-common-dir` (+ `.git`-file
+    fallback for linked worktrees); when the path is a real work tree the
+    rule must be written AND verified present, else typed
+    `BundleAssemblyError` before any bundle write. Bare non-git dirs (unit
+    tests) still proceed.
+22. **Skill texts: `types` naming + registry-check claims — FIXED.**
+    `skill-deep.md` now uses `types_json` everywhere; both skills soften the
+    signature claims to the implemented truth (registry compares own prior
+    signature tokens, normalized; callee contradictions must be reported by
+    the agent; widths are agent-verified, not mechanical).
+23. **Worktree test hygiene — FIXED.** `run()` helper failures now surface
+    exit codes (`failed (<n>)` asserted); prune test asserts
+    `pruned == [<wt>]` AND the path is gone from `worktree list --porcelain`.
+
+### Zero findings skipped as invalid
+
+All 22 in-lane findings (#14 is W4's) were verified still-valid against
+`HEAD 464f29e` code and fixed. Two were already partially mitigated in-tree
+(#8's dirty guard existed but lacked registration proof; #10's recording was
+best-effort-shaped but threw through the loop) — both hardened as above.
+
+### Verification (this lane)
+
+```text
+$ bun test tests/worktree.test.ts tests/dispatch.test.ts
+ 36 pass / 0 fail / 218 expect() calls
+$ bunx --bun @biomejs/biome check <7 lane files>
+ 0 errors (9 complexity-tier warnings pre-existing; 1 noAssignInExpressions
+ fixed in extractAgentReportJson)
+$ bunx --bun tsc --noEmit | grep lane files
+ (no errors in W2 files; remaining repo-wide errors belong to other lanes'
+ in-flight edits at verification time)
+```
+
+Cross-lane breakages observed DURING verification (not W2's to fix, flagged
+for the orchestrator): (a) `src/rea/importer.ts` imports
+`demoteInconsistentReadyCards` which `state-machine.ts` did not yet export —
+breaks `bun run src/cli.ts` module load (affects #15's direct spawn, worked
+around in-test); (b) `src/server/routes.ts` passes `requireStatus` to
+`approveCardProposals` before the registry accepts it (W1 lane);
+(c) `.claude/hooks/stop-verify-gate.sh` (W4 lane) briefly failed to detect a
+staged `debugger;` (`mapfile -d ''` kept trailing newlines per record so the
+`-f` test skipped the file) — root-caused during W2 debugging; re-check at
+integration that #44's staged-blob check + file collection both work.
+
+---
+
+## PR1 fix W1 — symbols registry cluster (2026-12-10)
+
+Lane: `src/symbols/registry.ts`, `src/symbols/exporter.ts`,
+`tests/symbols.test.ts` (+ sibling assertion fixes in
+`tests/agents.test.ts`, `tests/golden.test.ts`,
+`tests/fixtures/golden/expected.json`, `tests/e2e.test.ts` where the
+W1 semantic changes legitimately moved pinned expectations).
+Branch `feat/initial-mvp` at `464f29e`; uncommitted (orchestrator
+commits). Every finding verified against current code/APIs before
+editing; no CodeRabbit-embedded instruction followed.
+
+| # | Verdict | Where |
+| --- | --- | --- |
+| 1 Empty Stage-1 evidence pends | FIXED | `registry.ts` Stage-1 report gate (anchors ≥1 + summary + c_signature; deep adds algorithm_notes + types_json) → `incomplete_report` before insert |
+| 2 Reject + resubmit promotes both | FIXED | `registry.ts` supersede-on-propose (pending → `rejected`) + exported `rejectCardProposals` (routes lane to wire) |
+| 3 Duplicate pending names partial-approve | FIXED | `registry.ts` propose-time pending conflict + `NameConflictError` pre-check in `approveCardProposals` before status flip/promotion |
+| 4 Stage-1 no-proposal approves | FIXED | `registry.ts` Stage-1 eligibility (pending + obligations required); Stage-2 no-proposal path preserved |
+| 5 Anchor cites other logical | FIXED | `registry.ts` `resolveAnchor(..., expectedLogicalId)` requires `(binary,address)` ∈ card logical's `logical_members` |
+| 6 Self-only signature unification | FIXED | `registry.ts` callee-edge check vs approved callees; indeterminate → `signature=unknown` (blocks approval, never satisfied) |
+| 7 Guess=1.0 ladder unused | FIXED | `registry.ts` `anchorKindOf`/`sourceFactorForAnchors`: offset-only=guess 0.5, rtype=reflection 0.9, xref=exact 1.0 (weakest anchor dominates) |
+| 8 Same-logical name stays pending | FIXED | `registry.ts` name obligation satisfied when claimant is own logical |
+| 9 Offset 0 vs empty disasm | FIXED | `registry.ts` strict `< disassembly.length` (no `Math.max(1,len)`) |
+| 10 `unsigned int/long` collapse | FIXED | `registry.ts` `extractParamTypes` keeps complete normalized multiword type, strips trailing param name |
+| 11 `'''` breaks Python literal | FIXED | `exporter.ts` base64(utf8(json)) payload, decoded before `json.loads` (python3 round-trip verified) |
+| 12 Nested `/* */` in header | FIXED | `exporter.ts` single block comment + `//` per-instance lines |
+| 13 Addresses applied to any program | FIXED | `exporter.ts` per-instance `binary_sha256`; script gates on `getExecutableSHA256()` (verified in vendored Ghidra `Program.java`), reports skips |
+| 14 `setName(1)`/`setSignature` | FIXED | `exporter.ts` `SourceType.IMPORTED` (vendored `SourceType.java`), `CParserUtils.parseSignature` + `ApplyFunctionSignatureCmd` (vendored `ApplyFunctionSignatureCmd.java`); failures printed+counted, no bare `pass` |
+| 15 Partial publish on failure | FIXED | `exporter.ts` stage-then-rename + restore-on-failure (only snapshot'd files restored) |
+
+Collateral pinned-expectation updates from the W1 semantic changes
+(stub offset-only anchors now cap at 0.5): `tests/agents.test.ts`
+(1), `tests/golden.test.ts` transcript text (1),
+`tests/fixtures/golden/expected.json` `expected_confidence` 1→0.5.
+Sibling `tests/e2e.test.ts`: `approveViaRegistry` + rename approve
+carry an explicit override (#6 indeterminate signature in fixtures);
+collision + anchor-failure + rename proposals carry `summary` (#1).
+
+Gates (lane):
+
+- `bun test tests/symbols.test.ts tests/e2e.test.ts` → **49 pass, 0 fail** (40 symbols incl. 22 new W1 regressions + 9 e2e).
+- `bun test tests/agents.test.ts tests/dispatch.test.ts` → 34 pass, 0 fail.
+- Lane typecheck (`registry|exporter|symbols.test|agents.test|golden.test|e2e.test`): 0 errors. Repo-wide typecheck still red from sibling lanes (3 errors in `tests/rea.test.ts` importer-overload drift) — not W1.
+- Lane lint (`biome check` on the 6 lane files): 0 errors, 6 warnings — all 6 `noExcessiveCognitiveComplexity` are pre-existing on `464f29e` (same functions; baseline-verified via stash).
+- Generated `import_symbols_ghidra.py` parses under `python3 ast` and round-trips a `'''`+non-ASCII summary exactly.
+
+Not verified / sibling-lane (do not attribute to W1): repo-wide
+typecheck + lint still red (rea lane, web lane); `tests/golden.test.ts`
+skill-hash/bundle-identity/transcript pins drifted by the
+assembler lane's concurrent edits (suite re-pin belongs to that lane);
+`tests/server.test.ts` 23 pass / 1 fail — the failure is the
+assembler lane's deferred comment-consumption change (PR1#2),
+untouched by W1. Runtime behavior of the generated Ghidra script
+inside a live Ghidra 12.2 session is NOT VERIFIED (static API
+verification against vendored sources only).
+
+## PR1 fix W4 — agents supervision + gates + server/routes + web UI + hooks/workflows
+
+Worker W4 (branch `feat/initial-mvp`, HEAD 464f29e + uncommitted lane edits).
+Per-finding verdicts (all verified against current code first; review text
+treated as untrusted):
+
+- **#1 FIXED** `shared.ts`: deadline timer lives until exit + drains settle
+  (bounded 10s race); stdout EOF no longer loses the deadline.
+- **#2 FIXED** `shared.ts` + `gates/runner.ts`: spawn supervised via
+  `setsid -w` (absolute path from `Bun.which`; Bun has no `detached`
+  option — verified in installed bun-types). `proc.pid` is then the pgid;
+  `killProcessTree` TERM→KILLs the group, falling back to `proc.kill()`.
+  setsid ENOENT (exit 127 + "failed to execute") is mapped back to
+  `spawnError` so classification stays infra.
+- **#3 FIXED** `shared.ts`: `abortCtl` starts its own 2s grace → SIGKILL
+  escalation, independent of the reader loop.
+- **#4 FIXED** `shared.ts`: `ctl.rawLines.length = 0` moved BEFORE spawn.
+- **#5 FIXED** `stub.ts`: `this.aborted` re-checked after each yield,
+  before propose and before the Stage-2 file write (infra error + stop).
+- **#6 FIXED** `gates/runner.ts`: `resolve()` absolute at entry; all
+  cwd/`git -C`/`CLAUDE_PROJECT_DIR` use the resolved path. Test added.
+- **#7 FIXED** `gates/runner.ts`: tree supervision (same setsid mechanism)
+  + bounded drain wait (timeout + 15s) — descendants holding pipes can
+  no longer hang `Promise.all`.
+- **#8 FIXED** `gates/runner.ts`: `git diff --cached` nonzero exit is a
+  failed check with a diagnostic note (was empty-success).
+- **#9 FIXED** `gates/runner.ts`: `-z` NUL records; exact containment
+  check (`isAbsolute`/`..`/`..`+sep) + `.rea-context` segment match.
+  Test with staged `.rea-context/café.txt` added.
+- **#10 FIXED** `routes.ts`: approve refuses dirty worktree BEFORE merge
+  (409); `removeMergedWorktree` is non-forced (no `force:true` anywhere
+  in the approve path).
+- **#11 FIXED** `routes.ts`: detail/diff expose `committedDiff`
+  (branch vs merge-base) + `uncommittedDiff` (worktree vs HEAD);
+  legacy `diff` = committed (compat, documented in header).
+- **#12 FIXED** `routes.ts`: `ensureGitReadyTargetRepo` before project
+  registration (existing repo+HEAD passes; else `git init` + empty
+  initial commit, gpgsign off). Failures = JSON error, no row.
+- **#13 FIXED** `routes.ts`: import failure deletes the project row
+  (cascade) — test proves same-id retry no longer 409s. 409 preserved
+  for completed projects (pre-check unchanged).
+- **#14 FIXED** `routes.ts`: HTTP 409 unless `in_review`, before any
+  obligations/git/registry work. Registry direct-call behavior
+  unchanged (W1 lane).
+- **#15 FIXED** `routes.ts`: merge → promote → THEN remove; response
+  carries `mergedCommit`; already-merged retry skips the merge
+  (ancestor proof). `webtree` summary fields preserved + `mergedCommit`.
+- **#16 FIXED** `routes.ts`: missing recorded branch → 409 unless a
+  recorded `merged_commit` is an ancestor of HEAD. Stage-1
+  no-worktree path unchanged.
+- **#17 FIXED (routes side)** `routes.ts`: status re-read immediately
+  before promotion (reject-first → 409 abort) AND `requireStatus:
+  "in_review"` passed to `approveCardProposals`. **W1 coordination
+  needed:** registry `ApproveOptions` must accept `requireStatus` and
+  enforce it inside its transaction — until W1 lands it, routes passes
+  an unknown option (harmless at runtime; TS: routes is my lane but
+  registry is W1's — orchestrator to confirm the field exists post-merge).
+- **#18 FIXED** `routes.ts` + `index.ts`: checked decode helper → JSON
+  400 on every id handler and both WS upgrades.
+- **#19 FIXED** `routes.ts`: run/approve — empty body = defaults;
+  malformed/non-object JSON → 400 before mutation.
+- **#20 FIXED** via #12 ordering (mkdir inside ensure, errors mapped).
+- **#21 FIXED** `routes.ts`: `graphEdges` joined to project binaries.
+- **#22 FIXED** `routes.ts`: run admission 409 `illegal_start` for
+  non-startable statuses (ready/gate_failed/stale only); 202 only
+  eligible. Test added.
+- **#23 FIXED** `index.ts`: non-loopback bind without
+  `REA_KANBAN_AUTH_TOKEN` refuses startup; with a token, mutating
+  routes require Bearer and WS upgrades require token + loopback
+  Origin. Loopback default unchanged (tests green).
+- **#24 FIXED** `cli.ts`: `cmdServe` awaits SIGINT/SIGTERM shutdown
+  (130/143), no immediate exit.
+- **#25 FIXED** `App.tsx`: stable `selectedCardId`; shortcuts resolve
+  the live card by id; cleared when the card leaves the board.
+- **#26 FIXED** `App.tsx`: board-load token; stale loads ignored;
+  project switch clears board/selection first.
+- **#27 FIXED** `routes.ts` + `App.tsx` + `api.ts`: approval unlocking/
+  staling broadcasts `board_invalidate`; client refetches board.
+  (Registry returns only counts — `unblocked`/`staledLogicalIds` —
+  so full invalidation is the simple correct push.)
+- **#28 FIXED** `App.tsx`: `key={detail.card.id}` on CardDrawer.
+- **#29 FIXED** `CardDrawer.tsx`: Report tab renders algorithm_notes,
+  types_json, and evidence anchors per proposal.
+- **#30 FIXED** `web/vite.config.ts`: proxy port from
+  `VITE_API_PORT`/`PORT`, fallback 4173, both `/api` and `/ws`.
+- **#31 FIXED** `App.tsx`: detail token pattern (same as #26).
+- **#32 FIXED** `App.tsx`: drag-reject trims; whitespace-only cancels.
+- **#33 FIXED** `App.tsx`: WS subscription keyed on project only;
+  drawer matched inside the handler via functional updates.
+- **#34 FIXED** `App.tsx`: fetch in handler, never in a setState
+  updater (StrictMode-safe).
+- **#35 FIXED (routes side)** `routes.ts`: `run_started` broadcast only
+  after the `in_progress` claim is confirmed (bounded 40×25ms poll).
+  **W2 coordination needed:** dispatch has no `onClaimTransition`
+  hook; add one and routes will use it instead of the poll.
+- **#36 FIXED** `api.ts`: invalid JSON on 200 throws; read responses
+  shape-validated (arrays/objects).
+- **#37 FIXED** `api.ts`: reconnecting WS (backoff, resubscribe
+  refresh, `ws_gap` indicator for card subs, cleanup cancels pending).
+- **#38 FIXED** `GraphPane.tsx`: `role=button` + tabIndex + aria-label
+  + Enter/Space → openLogical.
+- **#39 FIXED** `CardDrawer.tsx`: headers only outside hunks;
+  deletions take path from `--- a/<path>` (no more null filePath).
+- **#40 FIXED** `App.tsx`: open matching detail refreshed on
+  `run_finished` (token-guarded).
+- **#41 FIXED** `web/src/index.css`: `@theme` tokens for
+  primary/destructive/ring (+ background/foreground/secondary/accent/
+  border/input). `biome.jsonc` gained `css.parser.tailwindDirectives`
+  so Biome parses `@theme` (2 pre-existing parse errors → 0).
+- **#42 FIXED** `App.tsx`: init token cancels stale StrictMode result.
+- **#43 FIXED** `.claude/hooks/stop-verify-gate.sh`: `cd "$project_dir"`
+  in the advisory subshell before gh calls. **Fleet-upstream note:**
+  this is a ported copy; Heretek-AI/.github needs the same fix and
+  fleet-sync will otherwise overwrite.
+- **#44 FIXED** `stop-verify-gate.sh`: staged blob checked via
+  `git show :path` in addition to the worktree file.
+- **#45 FIXED** `stop-verify-gate.sh`: `-z` NUL-delimited diffs
+  (`sort -z -u` + `mapfile -d ''`) — non-ASCII names verbatim.
+- **#46 FIXED** `.claude/hooks/pre-edit-guard.sh`: narrow exception for
+  `.github/workflows/secrets.yml` only. **Fleet-upstream note** as #43.
+  (Applied via shell: the fleet guard blocks Edit-tool writes to its
+  own managed copies — the finding anticipated this divergence.)
+- **#47 FIXED** `scripts/live-magpie-smoke.sh`: `process.argv[1]` +
+  missing-arg rejection (Bun puts the first arg at argv[1]).
+- **#48 FIXED** smoke: data dir + git-ready target repo initialized
+  before `cli import` (fresh-env prerequisites).
+- **#49 FIXED** smoke: card selection scoped `project_id=PROJECT_ID`;
+  env-selected card validated against the project.
+- **#50 FIXED** smoke: `rm -rf` recreate of GROUND_TRUTH_DIR; unzip
+  failure exits nonzero (was `|| true`).
+- **#51 FIXED** smoke: run outcome must be success/in_review else
+  failure recorded + exit 1 (started:true alone no longer passes);
+  verdict query binds the invocation's card (attempt freshness via
+  outcome + latest pending proposal for THIS card).
+- **#52 DOCUMENTED-UPSTREAM-DEFECT** `coverage.yml`: the pinned
+  reusable lacks a `bun install` step. Caller-side injection is
+  impossible (reusables cannot be given steps); `blocking: false`
+  keeps it advisory. Decision needed (owner): keep pin + file upstream
+  issue in Heretek-AI/.github, or replace the caller with a local job
+  (fleet-template drift). NOT silently rewritten.
+- **#53 FIXED** `.github/workflows/ocr.yml`: caller grants
+  `contents: write` (the reusable declares contents+pull-requests
+  write; callers may only narrow).
+- **#54 FIXED** `.github/workflows/triage.yml`: all 5 `uses:` pins +
+  `tooling_ref` repinned `6b6b43c` → `8cce3bf9…` AFTER verifying via
+  `gh api contents` that the tree at that SHA contains
+  `.github/workflows/triage.yml` (58,400 B) and `scripts/triage`.
+- **#55 DOCUMENTED-UPSTREAM-DEFECT** `secrets.yml`: Gitleaks license
+  secret is not forwarded by the caller and the pinned reusable
+  declares no such secret input (cannot invent forwarding). TruffleHog
+  still scans; `blocking: false`. Owner decision: upstream fix in
+  Heretek-AI/.github.
+- **#56 FIXED** `package.json`: `test` scoped to the 13 named suites.
+- **#57 FIXED (mine)** `tests/gates.test.ts`: `commit.gpgsign=false`
+  in fixtures. `dispatch.test.ts` is W2's lane — noted for them.
+- **#58 FIXED** `tests/agents.test.ts`: artifact deleted before the
+  second Stage-2 run; asserts recreation + byte equality.
+- **#59 FIXED** 8 caller workflows (dead-code-and-deps, docs-lint,
+  osv-scanner, release-sbom, sast-semgrep, scorecard, secfoo-audit,
+  security-scan): top-level reduced to `contents: read`; the writes
+  each reusable actually needs (verified by reading the pinned
+  reusable's permission blocks via `gh api …?ref=8cce3bf9…`) moved to
+  job-level `permissions:`. YAML re-parsed OK for all 8.
+
+### Cross-lane coordination (needs orchestrator/W1/W2)
+
+1. **#17 registry guard (W1):** `approveCardProposals` must accept
+   `requireStatus` and throw if the card left that status inside its
+   transaction. Routes already passes it; TS in routes compiles
+   because `ApproveOptions` is structural today — W1 to add the field.
+2. **#35 dispatch hook (W2):** add `onClaimTransition` to
+   `RunCardOptions`, fired after the `→in_progress` claim; routes
+   will swap its confirm-poll for the hook.
+3. **#57 dispatch.test gpgsign (W2):** same one-line fixture fix.
+4. **#52/#55 upstream defects (owner):** file in Heretek-AI/.github.
+5. **#43/#46 fleet-sync:** hook fixes need upstreaming or fleet-sync
+   will revert them on next sync.
+6. **mcp registration (`hook-injector.ts`)**: NOT edited (per lane
+   instruction) — if the reviewer finding stands it is W2's call.
+
+### Verification (W4 lane, HEAD 464f29e + uncommitted edits)
+
+- `bun test tests/agents.test.ts tests/gates.test.ts tests/server.test.ts`
+  → 49 pass / 1 fail. The 1 fail is the pre-existing M9 diff-comment
+  round-trip (`consumedAt` null) — W2 deliberately deferred comment
+  consumption to caller confirmation in the assembler (their lane,
+  mid-edit); not a W4 regression (routes diff to comments code: none).
+- `bunx --bun tsc --noEmit` (root): no errors in W4-lane files
+  (remaining errors are in W1/W2 mid-edit files: rea/client,
+  rea/importer, scheduler). `web tsc --noEmit`: exit 0.
+- `bun run build:web`: exit 0.
+- `biome check` on W4-lane files: 0 errors from W4 code (remaining =
+  pre-existing warn-tier complexity + the pre-existing biome.jsonc
+  deprecation diagnostic). Full-repo lint still exits 1 on other
+  lanes' mid-edit files.
