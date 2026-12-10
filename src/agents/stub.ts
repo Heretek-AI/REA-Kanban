@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { BundleTask } from "../context/assembler";
 import type { ReaDb } from "../db/client";
-import { listPendingProposalsByCard } from "../db/queries";
+import { deleteProposalById, getProposalById, listPendingProposalsByCard } from "../db/queries";
 import { C_IDENTIFIER_RE, type EvidenceAnchor, proposeSymbol } from "../symbols/registry";
 import type { AgentEvent, AgentRunner, RunOpts } from "./types";
 
@@ -187,6 +187,15 @@ export class StubRunner implements AgentRunner {
     const bundleSha = typeof task.bundle_sha256 === "string" ? task.bundle_sha256 : "";
     const now = this.opts.now ?? "2026-12-09T00:00:00.000Z";
     const proposalId = `prop:stub:${task.card_id}:${name}:${bundleSha.slice(0, 16)}`;
+    // PR1 CR2: after rejection the SAME deterministic id exists as a
+    // `rejected` row (pending-only lookup misses it → plain INSERT
+    // violates the PK and dispatch misclassifies it as infra). Delete
+    // the rejected row so the replayed bundle resubmits cleanly;
+    // a `pending` row still short-circuits below (idempotent replay).
+    const priorRow = getProposalById(this.reaDb, proposalId);
+    if (priorRow !== null && priorRow.status === "rejected") {
+      deleteProposalById(this.reaDb, proposalId);
+    }
     const existing = listPendingProposalsByCard(this.reaDb, task.card_id).find(
       (p) => p.id === proposalId,
     );

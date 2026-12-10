@@ -148,6 +148,8 @@ interface PreparedCache {
   getSymbolByName: ReturnType<ReaDb["db"]["prepare"]>;
   insertProposal: ReturnType<ReaDb["db"]["prepare"]>;
   listPendingProposalsByCard: ReturnType<ReaDb["db"]["prepare"]>;
+  getProposalById: ReturnType<ReaDb["db"]["prepare"]>;
+  deleteProposalById: ReturnType<ReaDb["db"]["prepare"]>;
   insertAttempt: ReturnType<ReaDb["db"]["prepare"]>;
   insertDiffComment: ReturnType<ReaDb["db"]["prepare"]>;
   listUnconsumedComments: ReturnType<ReaDb["db"]["prepare"]>;
@@ -254,6 +256,8 @@ function cacheFor(reaDb: ReaDb): PreparedCache {
     listPendingProposalsByCard: db.prepare(
       "SELECT * FROM symbol_proposals WHERE card_id = ? AND status = 'pending' ORDER BY created_at, id",
     ),
+    getProposalById: db.prepare("SELECT * FROM symbol_proposals WHERE id = ?"),
+    deleteProposalById: db.prepare("DELETE FROM symbol_proposals WHERE id = ?"),
     insertAttempt: db.prepare(
       `INSERT INTO task_attempts
          (id, card_id, attempt_no, agent, started_at, finished_at, exit_code,
@@ -503,6 +507,16 @@ export function insertProposal(reaDb: ReaDb, proposal: NewProposal): void {
 /** List a card's `pending` proposals in creation order. */
 export function listPendingProposalsByCard(reaDb: ReaDb, cardId: string): SymbolProposalRow[] {
   return cacheFor(reaDb).listPendingProposalsByCard.all(cardId) as SymbolProposalRow[];
+}
+
+/** Fetch one proposal by primary key (any status), or null. PR1 CR2. */
+export function getProposalById(reaDb: ReaDb, proposalId: string): SymbolProposalRow | null {
+  return (cacheFor(reaDb).getProposalById.get(proposalId) as SymbolProposalRow | null) ?? null;
+}
+
+/** Delete one proposal row by primary key (rejected-row reuse, PR1 CR2). */
+export function deleteProposalById(reaDb: ReaDb, proposalId: string): void {
+  cacheFor(reaDb).deleteProposalById.run(proposalId);
 }
 
 /** Record one agent session attempt (incl. `failure_class` per D10). */

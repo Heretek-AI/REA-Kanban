@@ -528,3 +528,35 @@ describe("ReplayRunner + recordRun", () => {
     expect(claudeEvents.map((e) => e.type)).toEqual(["system", "text", "done"]);
   }, 30_000);
 });
+
+// PR1 CR2 regression (orchestrator): replaying the same bundle after
+// proposal rejection must resubmit cleanly — the deterministic id's
+// rejected row is deleted first (pending-only lookup missed it and the
+// plain INSERT violated the PK, misclassified as infra).
+describe("PR1 CR2 — stub replay after rejection", () => {
+  test("rejected deterministic proposal does not crash the next stub run", async () => {
+    const { cardId, worktreePath } = seedBoard(1);
+    const config = loadConfig(worktreePath);
+    assembleBundle(reaDb, cardId, worktreePath, config);
+
+    const stub = new StubRunner(reaDb);
+    const first = await collect(stub, { prompt: "p", cwd: worktreePath });
+    expect(first[first.length - 1]?.type).toBe("done");
+    const pending1 = listPendingProposalsByCard(reaDb, cardId);
+    expect(pending1.length).toBe(1);
+
+    // Reviewer rejects the pending proposal (same mutation the reject
+    // handler performs via rejectCardProposals).
+    reaDb.db
+      .prepare("UPDATE symbol_proposals SET status = 'rejected' WHERE card_id = ?")
+      .run(cardId);
+    expect(listPendingProposalsByCard(reaDb, cardId).length).toBe(0);
+
+    // Replay the identical bundle: must propose again and finish done.
+    const second = await collect(stub, { prompt: "p", cwd: worktreePath });
+    expect(second[second.length - 1]?.type).toBe("done");
+    const pending2 = listPendingProposalsByCard(reaDb, cardId);
+    expect(pending2.length).toBe(1);
+    expect(pending2[0]?.id ?? "").toBe(pending1[0]?.id ?? "missing");
+  }, 30_000);
+});

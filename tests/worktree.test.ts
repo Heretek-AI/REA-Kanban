@@ -629,3 +629,27 @@ async function describeStatus(wt: string): Promise<string> {
   if (code !== 0) throw new Error(`git status failed (${code}) in ${wt}`);
   return out;
 }
+
+// PR1 CR2 regression (orchestrator): `-z` porcelain preserves exact
+// paths (trailing space) that text mode trims away.
+describe("PR1 CR2 — porcelain -z exact paths", () => {
+  test("parseWorktreeListPorcelainZ keeps trailing-space paths verbatim", () => {
+    const z = [
+      "worktree /tmp/repo/main",
+      "HEAD abcdef0123456789",
+      "branch refs/heads/main",
+      "",
+      "worktree /tmp/repo/space ",
+      "HEAD abcdef0123456789",
+      "branch refs/heads/spacebr",
+      "",
+      "",
+    ].join("\0");
+    const { parseWorktreeListPorcelainZ } =
+      require("../src/git/worktree") as typeof import("../src/git/worktree");
+    const entries = parseWorktreeListPorcelainZ(z);
+    expect(entries.map((e) => e.path)).toEqual(["/tmp/repo/main", "/tmp/repo/space "]);
+    expect(entries[1]?.path.endsWith(" ")).toBe(true);
+    expect(entries[1]?.branch).toBe("spacebr");
+  });
+});

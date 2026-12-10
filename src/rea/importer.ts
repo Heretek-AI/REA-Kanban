@@ -7,6 +7,7 @@ import {
   addMember,
   getBinaryByPlatform,
   getLogicalByKey,
+  getSymbolByLogical,
   insertBinary,
   insertCallEdge,
   insertFunctionInstance,
@@ -738,17 +739,29 @@ function persistMergePlan(
       });
     }
     if (isAutoResolvable(logical)) {
-      insertSymbol(reaDb, {
-        project_id: ctx.projectId,
-        logical_function_id: logicalId,
-        kind: "function",
-        canonical_name: logical.canonicalKey,
-        c_signature: logical.signature ?? "",
-        confidence: 1.0,
-        source: "prepass",
-        updated_at: ctx.now,
-      });
-      autoResolved += 1;
+      // PR1 CR2 (Major): never overwrite a reviewer-approved agent
+      // symbol with a prepass upsert. A later platform import may
+      // recover a signature for a canonical key a reviewer already
+      // approved for an unresolved vendor function (carded via W3 #19);
+      // the unconditional upsert would downgrade it to source='prepass',
+      // version 1, approved_by_card_id=NULL. Agent-approved rows win;
+      // prepass rows may still refresh prepass-owned rows.
+      const existing = getSymbolByLogical(reaDb, ctx.projectId, logicalId);
+      if (existing !== null && existing.source !== "prepass") {
+        // Reviewer-approved symbol preserved verbatim (no downgrade).
+      } else {
+        insertSymbol(reaDb, {
+          project_id: ctx.projectId,
+          logical_function_id: logicalId,
+          kind: "function",
+          canonical_name: logical.canonicalKey,
+          c_signature: logical.signature ?? "",
+          confidence: 1.0,
+          source: "prepass",
+          updated_at: ctx.now,
+        });
+        autoResolved += 1;
+      }
     }
   }
   for (const edge of ctx.plan.edges) {

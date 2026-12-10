@@ -485,6 +485,43 @@ export function parseWorktreeList(porcelain: string): WorktreeListEntry[] {
 }
 
 /**
+ * Parse `git worktree list --porcelain -z` output (PR1 CR2): verified
+ * against Git 2.56.1 — with `-z` EVERY field line is its own
+ * NUL-terminated record (`worktree <path>\0HEAD <sha>\0branch …\0\0`,
+ * entries separated by a double NUL, NO embedded newlines; paths are
+ * verbatim, so a trailing-space path round-trips exactly). Only the
+ * `worktree ` field prefix is removed; the remainder is the path
+ * byte-for-byte.
+ */
+export function parseWorktreeListPorcelainZ(zOutput: string): WorktreeListEntry[] {
+  const entries: WorktreeListEntry[] = [];
+  let current: WorktreeListEntry | null = null;
+  for (const field of zOutput.split("\0")) {
+    if (field.length === 0) {
+      // Double NUL = entry boundary (also the stream terminator).
+      current = null;
+      continue;
+    }
+    if (field.startsWith("worktree ")) {
+      current = {
+        path: field.slice("worktree ".length),
+        branch: null,
+        head: null,
+        bare: false,
+      };
+      entries.push(current);
+    } else if (current !== null && field.startsWith("HEAD ")) {
+      current.head = field.slice("HEAD ".length).trim();
+    } else if (current !== null && field.startsWith("branch ")) {
+      current.branch = field.slice("branch ".length).replace("refs/heads/", "").trim();
+    } else if (current !== null && field.trim() === "bare") {
+      current.bare = true;
+    }
+  }
+  return entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
  * Prune orphan worktree registrations (directories deleted out from
  * under git) via `git worktree prune`. Returns the paths that
  * DISAPPEARED from `git worktree list --porcelain` across the prune
@@ -493,16 +530,21 @@ export function parseWorktreeList(porcelain: string): WorktreeListEntry[] {
  */
 export async function pruneOrphanWorktrees(repoPath: string): Promise<string[]> {
   assertNoParentTraversal(repoPath, "repoPath");
-  const before = await runGit(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
-  if (before.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "list"], before);
-  const known = new Set(parseWorktreeList(before.stdout).map((e) => e.path));
+  // PR1 CR2: `-z` porcelain preserves exact paths (trailing spaces,
+  // non-ASCII) — text mode trims/quotes and loses them.
+  const listArgv = ["git", "-C", repoPath, "worktree", "list", "--porcelain", "-z"];
+  const before = await runGit(listArgv);
+  if (before.exitCode !== 0)
+    throw gitError(["git", "-C", repoPath, "worktree", "list", "-z"], before);
+  const known = new Set(parseWorktreeListPorcelainZ(before.stdout).map((e) => e.path));
 
   const prune = await runGit(["git", "-C", repoPath, "worktree", "prune", "-v"]);
   if (prune.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "prune"], prune);
 
-  const after = await runGit(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
-  if (after.exitCode !== 0) throw gitError(["git", "-C", repoPath, "worktree", "list"], after);
-  const remaining = new Set(parseWorktreeList(after.stdout).map((e) => e.path));
+  const after = await runGit(listArgv);
+  if (after.exitCode !== 0)
+    throw gitError(["git", "-C", repoPath, "worktree", "list", "-z"], after);
+  const remaining = new Set(parseWorktreeListPorcelainZ(after.stdout).map((e) => e.path));
   return [...known].filter((p) => !remaining.has(p)).sort();
 }
 

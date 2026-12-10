@@ -415,6 +415,51 @@ describe("importBinary end-to-end (offline overrides)", () => {
     expect(seedCards(reaDb, "p1", config)).toBe(2);
     expect(counts().cards).toBe(afterFirst.cards);
   });
+
+  // PR1 CR2 regression (orchestrator, Major): a later platform import
+  // that recovers a prepass signature for a canonical key must NOT
+  // downgrade a reviewer-approved agent symbol (source/version/
+  // approved_by_card_id preserved verbatim).
+  test("agent-approved symbol is not overwritten by prepass upsert (CR2)", async () => {
+    await importLinux();
+    const stdlib = getLogicalByKey(reaDb, "p1", "fmt.Sprintf");
+    expect(stdlib).not.toBeNull();
+    const lid = stdlib?.id ?? "";
+
+    // Simulate reviewer approval: agent-sourced symbol v3 w/ approver.
+    // FK: approved_by_card_id must reference a real card — use an
+    // existing card id from this import (any card proves the FK path;
+    // the assertion targets the symbol row, not the card identity).
+    const anyCard = reaDb.db.query("SELECT id FROM cards LIMIT 1").get() as { id: string } | null;
+    expect(anyCard).not.toBeNull();
+    reaDb.db
+      .prepare(
+        "UPDATE symbols SET source = 'agent', version = 3, canonical_name = 'ReviewedSprintf', " +
+          "c_signature = 'int ReviewedSprintf(char *s)', approved_by_card_id = ? " +
+          "WHERE logical_function_id = ?",
+      )
+      .run(anyCard?.id ?? "", lid);
+
+    // Re-import (same binary/platform, identical digest → idempotent path).
+    await importLinux();
+
+    const after = reaDb.db
+      .query(
+        "SELECT canonical_name, c_signature, source, version, approved_by_card_id FROM symbols WHERE logical_function_id = ?",
+      )
+      .get(lid) as {
+      canonical_name: string;
+      c_signature: string;
+      source: string;
+      version: number;
+      approved_by_card_id: string | null;
+    };
+    expect(after.source).toBe("agent");
+    expect(after.version).toBe(3);
+    expect(after.canonical_name).toBe("ReviewedSprintf");
+    expect(after.c_signature).toBe("int ReviewedSprintf(char *s)");
+    expect(after.approved_by_card_id).toBe(anyCard?.id ?? "");
+  });
 });
 
 describe("client argv construction (no shell strings)", () => {

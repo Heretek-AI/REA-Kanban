@@ -2981,3 +2981,19 @@ were resolved against the narrowing; if Scorecard re-flags the restored
 top-level writes on the next run, the correct fix belongs upstream in
 the reusable permission design, not in callers. Coverage/OCR startup
 failures predate this (upstream defects, documented #52/#55/#53-fixed).
+
+### PR1 CR2 fixes (orchestrator, round-2 CodeRabbit)
+
+- **Major importer approved-symbol overwrite:** prepass auto-resolve
+  upsert (`src/rea/importer.ts`) now skips logicals whose existing
+  symbol `source != 'prepass'` (reviewer-approved agent rows preserved
+  verbatim: name/signature/version/approved_by_card_id).
+- **Stub replay after rejection:** deterministic proposal id lookup
+  widened to any-status row; `rejected` rows deleted before resubmit
+  (pending rows still short-circuit). New `getProposalById`/
+  `deleteProposalById` query helpers.
+- **Prune exact paths:** `parseWorktreeListPorcelainZ` parses Git 2.56
+  `-z` wire format (each field NUL-terminated, double-NUL entry
+  boundary, verbatim paths incl. trailing spaces); prune uses
+  `--porcelain -z` before/after. Regression: trailing-space unit test
+  + real-format probe.
