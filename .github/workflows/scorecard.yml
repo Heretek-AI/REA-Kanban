@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   scorecard:
-    uses: Heretek-AI/.github/.github/workflows/scorecard.yml@0000000000000000000000000000000000000000 # main
+    uses: Heretek-AI/.github/.github/workflows/scorecard.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
     with:
       publish_results: true
       upload_sarif: true

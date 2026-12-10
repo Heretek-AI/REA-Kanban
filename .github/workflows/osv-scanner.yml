@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   osv-scan:
-    uses: Heretek-AI/.github/.github/workflows/osv-scanner-reusable.yml@0000000000000000000000000000000000000000 # main
+    uses: Heretek-AI/.github/.github/workflows/osv-scanner-reusable.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
     with:
       fail-on-vuln: false
       upload-sarif: true

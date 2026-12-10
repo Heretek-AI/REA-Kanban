@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   security-scan:
-    uses: Heretek-AI/.github/.github/workflows/security-scan.yml@0000000000000000000000000000000000000000 # main
+    uses: Heretek-AI/.github/.github/workflows/security-scan.yml@8cce3bf9b4a776e1473817d7077c82ec805face8 # main
     with:
       severity: HIGH,CRITICAL
       exit_code: "0"
